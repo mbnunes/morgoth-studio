@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=MorgothStudio
+Comment=Cross-platform MongoDB GUI
+Exec=morgothstudio
+Icon=morgothstudio
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=morgothstudio

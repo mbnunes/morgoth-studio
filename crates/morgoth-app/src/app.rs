@@ -1,0 +1,790 @@
+//! Main window: menu, toolbar, connection tree, dock area and status bar.
+
+use std::collections::HashMap;
+
+use egui::{Id, RichText, Ui};
+use egui_dock::{DockArea, DockState, TabViewer};
+use egui_phosphor::regular as icon;
+use morgoth_core::connection::ConnectionProfile;
+use morgoth_core::ejson;
+use morgoth_core::store::ProfileStore;
+use serde::{Deserialize, Serialize};
+
+use crate::backend::{Backend, ConnId, Mutation, Reply, ReqId, Request};
+use crate::ui::conn_dialogs::{ConnManager, ManagerAction};
+use crate::ui::tabs::{AggregateTab, CollectionTab, ShellTab, Tab, TabKind};
+use crate::ui::tree::{ConnNode, ConnState, Load, Tree};
+use crate::ui::{AppAction, Confirm, Ctx, IndexDialog, Prompt, PromptKind, Route, Status, widgets};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: Theme,
+    pub page_size: u64,
+    pub font_scale: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Dark,
+            page_size: 50,
+            font_scale: 1.0,
+        }
+    }
+}
+
+const SETTINGS_KEY: &str = "morgothstudio.settings";
+
+pub struct MorgothApp {
+    backend: Backend,
+    store: ProfileStore,
+    profiles: Vec<ConnectionProfile>,
+    settings: Settings,
+    tree: Tree,
+    dock: DockState<Tab>,
+    next_tab_id: u64,
+    routes: HashMap<ReqId, Route>,
+    status: Status,
+    manager: ConnManager,
+    prompt: Option<Prompt>,
+    prompt_error: Option<String>,
+    confirm: Option<Confirm>,
+    index_dialog: Option<IndexDialog>,
+    show_about: bool,
+    applied_theme: Option<(Theme, f32)>,
+}
+
+impl MorgothApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        cc.egui_ctx.set_fonts(fonts);
+
+        let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
+        let store = ProfileStore::default_location();
+        let mut status = Status::default();
+        let profiles = match store.load() {
+            Ok(p) => p,
+            Err(e) => {
+                status.error(format!("Could not load saved connections: {e:#}"));
+                Vec::new()
+            }
+        };
+        let backend = Backend::start(cc.egui_ctx.clone());
+        let manager = ConnManager::opened();
+        Self {
+            backend,
+            store,
+            profiles,
+            settings,
+            tree: Tree::default(),
+            dock: DockState::new(vec![Tab { id: 0, kind: TabKind::Welcome }]),
+            next_tab_id: 1,
+            routes: HashMap::new(),
+            status,
+            manager,
+            prompt: None,
+            prompt_error: None,
+            confirm: None,
+            index_dialog: None,
+            show_about: false,
+            applied_theme: None,
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        let want = (self.settings.theme, self.settings.font_scale);
+        if self.applied_theme == Some(want) {
+            return;
+        }
+        self.applied_theme = Some(want);
+        match self.settings.theme {
+            Theme::Dark => ctx.set_visuals(egui::Visuals::dark()),
+            Theme::Light => ctx.set_visuals(egui::Visuals::light()),
+        }
+        ctx.set_zoom_factor(self.settings.font_scale);
+    }
+
+    fn save_profiles(&mut self) {
+        if let Err(e) = self.store.save(&self.profiles) {
+            self.status.error(format!("Could not save connections: {e:#}"));
+        }
+    }
+
+    fn conn_names(&self) -> HashMap<ConnId, String> {
+        self.tree.conns.iter().map(|c| (c.profile.id, c.profile.name.clone())).collect()
+    }
+
+    fn add_tab(&mut self, kind: TabKind) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        self.dock.push_to_focused_leaf(Tab { id, kind });
+    }
+
+    /// Focus an existing tab matching the predicate, returning whether one was found.
+    fn focus_tab(&mut self, pred: impl Fn(&Tab) -> bool) -> bool {
+        if let Some(path) = self.dock.find_tab_from(|t| pred(t)) {
+            let _ = self.dock.set_active_tab(path);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn connect(&mut self, profile: ConnectionProfile) {
+        if self.tree.is_open(profile.id) {
+            self.status.info(format!("'{}' is already open", profile.name));
+            return;
+        }
+        let needs_pw = if profile.use_uri {
+            // user@ without password in the URI
+            let rest = profile.uri.split_once("://").map(|(_, r)| r).unwrap_or("");
+            let authority = rest.split('/').next().unwrap_or("");
+            authority.rfind('@').is_some_and(|at| !authority[..at].contains(':'))
+        } else {
+            profile.auth.needs_password() && !profile.username.is_empty()
+        };
+        if needs_pw && profile.password.is_empty() {
+            self.prompt = Some(Prompt {
+                title: format!("Password for {}", profile.name),
+                label: format!(
+                    "Password for user '{}'",
+                    if profile.use_uri {
+                        "(from URI)".to_string()
+                    } else {
+                        profile.username.clone()
+                    }
+                ),
+                value: String::new(),
+                second: None,
+                kind: PromptKind::Password { profile: Box::new(profile) },
+                password: true,
+            });
+            return;
+        }
+        let conn = profile.id;
+        self.status.info(format!("Connecting to {}…", profile.name));
+        self.tree.conns.push(ConnNode {
+            profile: profile.clone(),
+            state: ConnState::Connecting,
+            dbs: Load::Idle,
+        });
+        let id = self.backend.send(Request::Connect { profile });
+        self.routes.insert(id, Route::Connect(conn));
+    }
+
+    fn disconnect(&mut self, conn: ConnId) {
+        // Close tabs bound to the connection, cancelling their requests.
+        let mut to_cancel = Vec::new();
+        self.dock.retain_tabs(|t| {
+            if t.conn() == Some(conn) {
+                to_cancel.extend(t.pending());
+                false
+            } else {
+                true
+            }
+        });
+        for id in to_cancel {
+            self.backend.cancel(id);
+        }
+        self.tree.remove(conn);
+        let id = self.backend.send(Request::Disconnect { conn });
+        self.routes.insert(id, Route::Disconnect);
+    }
+
+    fn process_responses(&mut self) {
+        let responses = self.backend.poll();
+        if responses.is_empty() {
+            return;
+        }
+        let conn_names = self.conn_names();
+        let mut actions = Vec::new();
+        for resp in responses {
+            let Some(route) = self.routes.remove(&resp.id) else { continue };
+            let mut ctx = Ctx {
+                backend: &self.backend,
+                routes: &mut self.routes,
+                actions: &mut actions,
+                status: &mut self.status,
+                conn_names: &conn_names,
+            };
+            match route {
+                Route::Tab(tab_id) => {
+                    if let Some((_, tab)) = self.dock.iter_all_tabs_mut().find(|(_, t)| t.id == tab_id) {
+                        tab.on_response(resp.id, resp.result, &mut ctx);
+                    }
+                }
+                Route::Tree(conn) => {
+                    if let Err(e) = &resp.result {
+                        ctx.status.error(e.clone());
+                    }
+                    self.tree.on_response(conn, resp.result);
+                }
+                Route::TreeMutation { conn, refresh_db } => match resp.result {
+                    Ok(Reply::Mutated(msg)) => {
+                        ctx.status.info(msg);
+                        match refresh_db {
+                            Some(db) => self.tree.refresh_collections(conn, &db, &mut ctx),
+                            None => self.tree.refresh_databases(conn, &mut ctx),
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => ctx.status.error(e),
+                },
+                Route::Connect(conn) => {
+                    let Some(node) = self.tree.find_mut(conn) else { continue };
+                    match resp.result {
+                        Ok(Reply::Connected(info)) => {
+                            ctx.status
+                                .info(format!("Connected to {} (MongoDB {}, {} ms)", node.profile.name, info.version, info.latency_ms));
+                            node.state = ConnState::Connected(info);
+                            node.dbs = Load::Loading;
+                            ctx.send(Route::Tree(conn), Request::ListDatabases { conn });
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            ctx.status.error(format!("Connection to {} failed: {e}", node.profile.name));
+                            node.state = ConnState::Failed(e);
+                        }
+                    }
+                }
+                Route::Disconnect => {}
+                Route::TestConnection => {
+                    if let Some(ed) = &mut self.manager.editor {
+                        ed.on_test_result(resp.id, resp.result);
+                    }
+                }
+            }
+        }
+        self.handle_actions(actions);
+    }
+
+    fn handle_actions(&mut self, actions: Vec<AppAction>) {
+        for a in actions {
+            match a {
+                AppAction::OpenCollection { conn, db, coll } => {
+                    let found = self.focus_tab(|t| matches!(&t.kind, TabKind::Collection(c) if c.conn == conn && c.db == db && c.coll == coll));
+                    if !found {
+                        self.add_tab(TabKind::Collection(Box::new(CollectionTab::new(conn, db, coll, self.settings.page_size))));
+                    }
+                }
+                AppAction::OpenAggregate { conn, db, coll } => {
+                    self.add_tab(TabKind::Aggregate(Box::new(AggregateTab::new(conn, db, coll))));
+                }
+                AppAction::OpenShell { conn, db } => self.add_tab(TabKind::Shell(Box::new(ShellTab::new(conn, db)))),
+                AppAction::Prompt(p) => {
+                    self.prompt = Some(p);
+                    self.prompt_error = None;
+                }
+                AppAction::Confirm(c) => self.confirm = Some(c),
+                AppAction::CreateIndex { conn, db, coll } => {
+                    self.index_dialog = Some(IndexDialog {
+                        conn,
+                        db,
+                        coll,
+                        keys: "{ field: 1 }".into(),
+                        name: String::new(),
+                        unique: false,
+                        sparse: false,
+                        error: None,
+                    })
+                }
+                AppAction::RefreshDatabases(conn) => self.with_ctx(|tree, ctx| tree.refresh_databases(conn, ctx)),
+                AppAction::RefreshCollections { conn, db } => self.with_ctx(|tree, ctx| tree.refresh_collections(conn, &db, ctx)),
+                AppAction::Disconnect(conn) => self.disconnect(conn),
+                AppAction::ShowConnectionManager => self.manager.open = true,
+            }
+        }
+    }
+
+    /// Run a closure with the tree and a fresh context (for out-of-frame calls).
+    fn with_ctx(&mut self, f: impl FnOnce(&mut Tree, &mut Ctx)) {
+        let names = self.conn_names();
+        let mut actions = Vec::new();
+        let mut ctx = Ctx {
+            backend: &self.backend,
+            routes: &mut self.routes,
+            actions: &mut actions,
+            status: &mut self.status,
+            conn_names: &names,
+        };
+        f(&mut self.tree, &mut ctx);
+        if !actions.is_empty() {
+            self.handle_actions(actions);
+        }
+    }
+
+    fn tree_mutation(&mut self, conn: ConnId, op: Mutation, refresh_db: Option<String>) {
+        let id = self.backend.send(Request::Mutate { conn, op });
+        self.routes.insert(id, Route::TreeMutation { conn, refresh_db });
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button(format!("{} Connection Manager…", icon::PLUGS_CONNECTED)).clicked() {
+                    self.manager.open = true;
+                    ui.close();
+                }
+                let open: Vec<(ConnId, String)> = self.tree.conns.iter().map(|c| (c.profile.id, c.profile.name.clone())).collect();
+                if !open.is_empty() {
+                    ui.menu_button(format!("{} Disconnect", icon::PLUGS), |ui| {
+                        for (id, name) in open {
+                            if ui.button(name).clicked() {
+                                self.disconnect(id);
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                if ui.button(format!("{} Quit", icon::SIGN_OUT)).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("View", |ui| {
+                ui.label("Theme");
+                ui.radio_value(&mut self.settings.theme, Theme::Dark, "Dark");
+                ui.radio_value(&mut self.settings.theme, Theme::Light, "Light");
+                ui.separator();
+                ui.label("Zoom");
+                ui.add(egui::Slider::new(&mut self.settings.font_scale, 0.7..=2.0).step_by(0.05));
+                ui.separator();
+                ui.label("Default page size");
+                egui::ComboBox::from_id_salt("default_page_size")
+                    .selected_text(self.settings.page_size.to_string())
+                    .show_ui(ui, |ui| {
+                        for n in [20, 50, 100, 200, 500] {
+                            ui.selectable_value(&mut self.settings.page_size, n, n.to_string());
+                        }
+                    });
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button(format!("{} About MorgothStudio", icon::INFO)).clicked() {
+                    self.show_about = true;
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let sel = self.tree.selected.clone();
+        let connected = sel
+            .conn
+            .is_some_and(|c| self.tree.conns.iter().any(|n| n.profile.id == c && matches!(n.state, ConnState::Connected(_))));
+        ui.horizontal(|ui| {
+            if widgets::tool_button(ui, icon::PLUGS_CONNECTED, "Connect", true)
+                .on_hover_text("Open the Connection Manager")
+                .clicked()
+            {
+                self.manager.open = true;
+            }
+            ui.separator();
+            let coll_sel = sel.coll.is_some();
+            if widgets::tool_button(ui, icon::TABLE, "Collection", coll_sel && connected)
+                .on_hover_text("Open the selected collection")
+                .clicked()
+            {
+                self.handle_actions(vec![AppAction::OpenCollection {
+                    conn: sel.conn.unwrap(),
+                    db: sel.db.clone().unwrap(),
+                    coll: sel.coll.clone().unwrap(),
+                }]);
+            }
+            if widgets::tool_button(ui, icon::TERMINAL_WINDOW, "Shell", connected)
+                .on_hover_text("Open a mongosh shell for the selection")
+                .clicked()
+            {
+                self.handle_actions(vec![AppAction::OpenShell {
+                    conn: sel.conn.unwrap(),
+                    db: sel.db.clone().unwrap_or_default(),
+                }]);
+            }
+            if widgets::tool_button(ui, icon::FUNNEL, "Aggregate", coll_sel && connected)
+                .on_hover_text("Aggregation editor for the selected collection")
+                .clicked()
+            {
+                self.handle_actions(vec![AppAction::OpenAggregate {
+                    conn: sel.conn.unwrap(),
+                    db: sel.db.clone().unwrap(),
+                    coll: sel.coll.clone().unwrap(),
+                }]);
+            }
+            ui.separator();
+            if widgets::tool_button(ui, icon::ARROW_CLOCKWISE, "Refresh", connected)
+                .on_hover_text("Refresh the selected tree node")
+                .clicked()
+            {
+                let conn = sel.conn.unwrap();
+                match sel.db.clone() {
+                    Some(db) => self.handle_actions(vec![AppAction::RefreshCollections { conn, db }]),
+                    None => self.handle_actions(vec![AppAction::RefreshDatabases(conn)]),
+                }
+            }
+            if widgets::tool_button(ui, icon::PLUGS, "Disconnect", sel.conn.is_some()).clicked() {
+                self.disconnect(sel.conn.unwrap());
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let pending = self.routes.len();
+            if pending > 0 {
+                ui.spinner();
+            }
+            let text = if self.status.message.is_empty() {
+                "Ready".to_string()
+            } else {
+                self.status.message.clone()
+            };
+            let rt = if self.status.is_error {
+                RichText::new(format!("{} {text}", icon::WARNING_CIRCLE)).color(ui.visuals().error_fg_color)
+            } else {
+                RichText::new(text)
+            };
+            ui.add(egui::Label::new(rt).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let n = self.tree.conns.iter().filter(|c| matches!(c.state, ConnState::Connected(_))).count();
+                ui.label(widgets::muted(ui, format!("{} {n} connection(s)", icon::PLUGS_CONNECTED)));
+                if let Some(sel) = &self.tree.selected.conn
+                    && let Some(node) = self.tree.conns.iter().find(|c| c.profile.id == *sel)
+                    && let ConnState::Connected(info) = &node.state
+                {
+                    ui.separator();
+                    ui.label(widgets::muted(
+                        ui,
+                        format!("{} — MongoDB {} ({})", node.profile.name, info.version, info.topology),
+                    ));
+                }
+            });
+        });
+    }
+
+    fn dialogs(&mut self, ectx: &egui::Context) {
+        // Connection manager / editor.
+        let names = self.conn_names();
+        let mut actions = Vec::new();
+        let manager_actions = {
+            let mut ctx = Ctx {
+                backend: &self.backend,
+                routes: &mut self.routes,
+                actions: &mut actions,
+                status: &mut self.status,
+                conn_names: &names,
+            };
+            self.manager.show(ectx, &mut self.profiles, &mut ctx)
+        };
+        for a in manager_actions {
+            match a {
+                ManagerAction::Changed => self.save_profiles(),
+                ManagerAction::Connect(p) => self.connect(*p),
+            }
+        }
+        self.handle_actions(actions);
+
+        // Text prompt.
+        if let Some(p) = &mut self.prompt {
+            let mut done: Option<bool> = None;
+            let m = egui::Modal::new(Id::unique("prompt")).show(ectx, |ui| {
+                ui.set_min_width(340.0);
+                ui.heading(&p.title);
+                ui.label(&p.label);
+                let r = ui.add(egui::TextEdit::singleline(&mut p.value).password(p.password).desired_width(f32::INFINITY));
+                if !r.has_focus() && p.value.is_empty() && p.second.is_none() {
+                    r.request_focus();
+                }
+                let mut enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if let Some((label, value)) = &mut p.second {
+                    ui.label(label.as_str());
+                    let r2 = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+                    enter |= r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                }
+                if let Some(e) = &self.prompt_error {
+                    widgets::error_label(ui, e);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() || enter {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+            if m.should_close() {
+                done = Some(false);
+            }
+            match done {
+                Some(true) => {
+                    let p = self.prompt.take().unwrap();
+                    self.prompt_error = None;
+                    self.finish_prompt(p);
+                }
+                Some(false) => {
+                    self.prompt = None;
+                    self.prompt_error = None;
+                }
+                None => {}
+            }
+        }
+
+        // Confirmation of destructive tree operations.
+        if let Some(c) = &self.confirm {
+            let mut choice = None;
+            let m = egui::Modal::new(Id::unique("confirm")).show(ectx, |ui| {
+                ui.set_max_width(420.0);
+                ui.heading(&c.title);
+                ui.label(&c.message);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new(format!("{} {}", icon::TRASH, c.title)).color(ui.visuals().error_fg_color))
+                        .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            if m.should_close() {
+                choice = Some(false);
+            }
+            match choice {
+                Some(true) => {
+                    let c = self.confirm.take().unwrap();
+                    // Close tabs of a dropped collection / database.
+                    let (drop_db, drop_coll) = match &c.op {
+                        Mutation::DropDatabase { db } => (Some(db.clone()), None),
+                        Mutation::DropCollection { db, coll } => (Some(db.clone()), Some(coll.clone())),
+                        _ => (None, None),
+                    };
+                    if let Some(db) = drop_db {
+                        let conn = c.conn;
+                        self.dock.retain_tabs(|t| match &t.kind {
+                            TabKind::Collection(x) => !(x.conn == conn && x.db == db && drop_coll.as_ref().is_none_or(|c| *c == x.coll)),
+                            TabKind::Aggregate(x) => !(x.conn == conn && x.db == db && drop_coll.as_ref().is_none_or(|c| *c == x.coll)),
+                            _ => true,
+                        });
+                    }
+                    self.tree_mutation(c.conn, c.op, c.refresh_db);
+                }
+                Some(false) => self.confirm = None,
+                None => {}
+            }
+        }
+
+        // Create index.
+        if let Some(d) = &mut self.index_dialog {
+            let mut done: Option<bool> = None;
+            let m = egui::Modal::new(Id::unique("index_dialog")).show(ectx, |ui| {
+                ui.set_min_width(420.0);
+                ui.heading(format!("Add Index — {}.{}", d.db, d.coll));
+                ui.label("Keys");
+                widgets::code_editor(ui, Id::unique("index_keys"), &mut d.keys, "js", 3);
+                ui.label(widgets::muted(
+                    ui,
+                    "e.g. { name: 1, age: -1 }, { location: \"2dsphere\" }, { \"$**\": \"text\" }",
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut d.name).hint_text("(generated)"));
+                });
+                ui.checkbox(&mut d.unique, "Unique");
+                ui.checkbox(&mut d.sparse, "Sparse");
+                if let Some(e) = &d.error {
+                    widgets::error_label(ui, e);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button(format!("{} Create", icon::PLUS)).clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+            if m.should_close() {
+                done = Some(false);
+            }
+            match done {
+                Some(true) => match ejson::parse_document(&d.keys) {
+                    Ok(keys) if !keys.is_empty() => {
+                        let d = self.index_dialog.take().unwrap();
+                        let op = Mutation::CreateIndex {
+                            db: d.db.clone(),
+                            coll: d.coll,
+                            keys,
+                            name: d.name,
+                            unique: d.unique,
+                            sparse: d.sparse,
+                        };
+                        self.tree_mutation(d.conn, op, Some(d.db));
+                    }
+                    Ok(_) => d.error = Some("Specify at least one key".into()),
+                    Err(e) => d.error = Some(e.to_string()),
+                },
+                Some(false) => self.index_dialog = None,
+                None => {}
+            }
+        }
+
+        if self.show_about {
+            egui::Window::new("About MorgothStudio")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut self.show_about)
+                .show(ectx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(icon::DATABASE).size(40.0));
+                        ui.heading(format!("MorgothStudio {}", env!("CARGO_PKG_VERSION")));
+                        ui.label("A cross-platform MongoDB GUI written in Rust + egui.");
+                        ui.label(widgets::muted(ui, "Windows · Linux · macOS · FreeBSD"));
+                        ui.add_space(6.0);
+                        ui.label(widgets::muted(ui, format!("Config: {}", self.store.dir().display())));
+                        match &self.backend.mongosh {
+                            Some(p) => ui.label(widgets::muted(ui, format!("mongosh: {}", p.display()))),
+                            None => ui.label(widgets::muted(ui, "mongosh: not found")),
+                        };
+                    });
+                });
+        }
+    }
+
+    fn finish_prompt(&mut self, p: Prompt) {
+        let value = p.value.trim().to_string();
+        match p.kind {
+            PromptKind::Password { mut profile } => {
+                profile.password = p.value;
+                self.connect(*profile);
+            }
+            PromptKind::CreateCollection { conn, db } => {
+                if value.is_empty() {
+                    return;
+                }
+                self.tree_mutation(conn, Mutation::CreateCollection { db: db.clone(), coll: value }, Some(db));
+            }
+            PromptKind::RenameCollection { conn, db, from } => {
+                if value.is_empty() || value == from {
+                    return;
+                }
+                let old = from.clone();
+                self.dock
+                    .retain_tabs(|t| !matches!(&t.kind, TabKind::Collection(x) if x.conn == conn && x.db == db && x.coll == old));
+                self.tree_mutation(
+                    conn,
+                    Mutation::RenameCollection {
+                        db: db.clone(),
+                        from,
+                        to: value,
+                    },
+                    Some(db),
+                );
+            }
+            PromptKind::CreateDatabase { conn } => {
+                if let Err(e) = morgoth_core::client::validate_database_name(&value) {
+                    self.prompt_error = Some(e.to_string());
+                    self.prompt = Some(Prompt {
+                        kind: PromptKind::CreateDatabase { conn },
+                        ..p
+                    });
+                    return;
+                }
+                // A database exists once it has a collection.
+                let coll = p
+                    .second
+                    .map(|(_, v)| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| "collection1".into());
+                self.tree_mutation(conn, Mutation::CreateCollection { db: value, coll }, None);
+            }
+        }
+    }
+}
+
+struct Viewer<'a, 'b> {
+    ctx: &'a mut Ctx<'b>,
+}
+
+impl TabViewer for Viewer<'_, '_> {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> Id {
+        Id::unique(("tab", tab.id))
+    }
+
+    fn title(&mut self, tab: &mut Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
+        tab.ui(ui, self.ctx);
+    }
+
+    fn on_close(&mut self, tab: &mut Tab) -> egui_dock::widgets::tab_viewer::OnCloseResponse {
+        for id in tab.pending() {
+            self.ctx.cancel(id);
+        }
+        egui_dock::widgets::tab_viewer::OnCloseResponse::Close
+    }
+
+    fn scroll_bars(&self, _tab: &Tab) -> [bool; 2] {
+        [false, false]
+    }
+}
+
+impl eframe::App for MorgothApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_theme(ctx);
+        self.process_responses();
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+
+        let names = self.conn_names();
+        let mut actions = Vec::new();
+        {
+            let mut ctx = Ctx {
+                backend: &self.backend,
+                routes: &mut self.routes,
+                actions: &mut actions,
+                status: &mut self.status,
+                conn_names: &names,
+            };
+            egui::Panel::left("tree").resizable(true).default_size(280.0).min_size(160.0).show(ui, |ui| {
+                ui.add_space(4.0);
+                self.tree.ui(ui, &mut ctx);
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let style = egui_dock::Style::from_egui(ui.style());
+                let mut viewer = Viewer { ctx: &mut ctx };
+                DockArea::new(&mut self.dock)
+                    .style(style)
+                    .show_leaf_collapse_buttons(false)
+                    .show_inside(ui, &mut viewer);
+            });
+        }
+        self.handle_actions(actions);
+        let ectx = ui.ctx().clone();
+        self.dialogs(&ectx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
