@@ -5,22 +5,26 @@ use egui_extras::syntax_highlighting::{CodeTheme, highlight};
 
 /// Multi-line code editor with syntax highlighting (`lang`: "js" or "json").
 pub fn code_editor(ui: &mut Ui, id: egui::Id, text: &mut String, lang: &'static str, rows: usize) -> egui::Response {
+    code_editor_output(ui, id, text, lang, rows).response.response
+}
+
+/// Like [`code_editor`], but returns the full output (cursor, galley…).
+pub fn code_editor_output(ui: &mut Ui, id: egui::Id, text: &mut String, lang: &'static str, rows: usize) -> egui::text_edit::TextEditOutput {
     let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
     let mut layouter = |ui: &Ui, buf: &dyn TextBuffer, wrap_width: f32| -> Arc<egui::Galley> {
         let mut job = highlight(ui.ctx(), ui.style(), &theme, buf.as_str(), lang);
         job.wrap.max_width = wrap_width;
         ui.ctx().fonts_mut(|f| f.layout_job(job))
     };
-    ui.add(
-        egui::TextEdit::multiline(text)
-            .id(id)
-            .font(egui::TextStyle::Monospace)
-            .code_editor()
-            .desired_rows(rows)
-            .lock_focus(true)
-            .desired_width(f32::INFINITY)
-            .layouter(&mut layouter),
-    )
+    egui::TextEdit::multiline(text)
+        .id(id)
+        .font(egui::TextStyle::Monospace)
+        .code_editor()
+        .desired_rows(rows)
+        .lock_focus(true)
+        .desired_width(f32::INFINITY)
+        .layouter(&mut layouter)
+        .show(ui)
 }
 
 /// Single-line monospace input used in the query bar.

@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, ConnId, Mutation, Reply, ReqId, Request};
 use crate::ui::conn_dialogs::{ConnManager, ManagerAction};
+use crate::ui::results::ViewMode;
 use crate::ui::tabs::{AggregateTab, CollectionTab, ShellTab, Tab, TabKind};
 use crate::ui::tree::{ConnNode, ConnState, Load, Tree};
-use crate::ui::{AppAction, Confirm, Ctx, IndexDialog, Prompt, PromptKind, Route, Status, widgets};
+use crate::ui::{AppAction, Confirm, Ctx, IndexDialog, Prompt, PromptKind, Route, Status, view_mode_key, widgets};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Theme {
@@ -29,6 +30,16 @@ pub struct Settings {
     pub theme: Theme,
     pub page_size: u64,
     pub font_scale: f32,
+    /// Result view mode last picked per collection (see `view_mode_key`).
+    pub view_modes: HashMap<String, ViewMode>,
+    /// Mode for collections that have none remembered yet: the last one picked.
+    pub default_view_mode: ViewMode,
+}
+
+impl Settings {
+    fn view_mode(&self, conn: ConnId, db: &str, coll: &str) -> ViewMode {
+        self.view_modes.get(&view_mode_key(conn, db, coll)).copied().unwrap_or(self.default_view_mode)
+    }
 }
 
 impl Default for Settings {
@@ -37,6 +48,8 @@ impl Default for Settings {
             theme: Theme::Dark,
             page_size: 50,
             font_scale: 1.0,
+            view_modes: HashMap::new(),
+            default_view_mode: ViewMode::Tree,
         }
     }
 }
@@ -273,13 +286,21 @@ impl MorgothApp {
                 AppAction::OpenCollection { conn, db, coll } => {
                     let found = self.focus_tab(|t| matches!(&t.kind, TabKind::Collection(c) if c.conn == conn && c.db == db && c.coll == coll));
                     if !found {
-                        self.add_tab(TabKind::Collection(Box::new(CollectionTab::new(conn, db, coll, self.settings.page_size))));
+                        self.add_tab(TabKind::Collection(Box::new({
+                            let mode = self.settings.view_mode(conn, &db, &coll);
+                            CollectionTab::new(conn, db, coll, self.settings.page_size, mode)
+                        })));
                     }
                 }
                 AppAction::OpenAggregate { conn, db, coll } => {
-                    self.add_tab(TabKind::Aggregate(Box::new(AggregateTab::new(conn, db, coll))));
+                    let mode = self.settings.view_mode(conn, &db, &coll);
+                    self.add_tab(TabKind::Aggregate(Box::new(AggregateTab::new(conn, db, coll, mode))));
                 }
                 AppAction::OpenShell { conn, db } => self.add_tab(TabKind::Shell(Box::new(ShellTab::new(conn, db)))),
+                AppAction::RememberViewMode { key, mode } => {
+                    self.settings.view_modes.insert(key, mode);
+                    self.settings.default_view_mode = mode;
+                }
                 AppAction::Prompt(p) => {
                     self.prompt = Some(p);
                     self.prompt_error = None;

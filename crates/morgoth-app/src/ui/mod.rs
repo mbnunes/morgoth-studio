@@ -1,3 +1,4 @@
+pub mod completion;
 pub mod conn_dialogs;
 pub mod doc_editor;
 pub mod results;
@@ -79,16 +80,44 @@ pub struct IndexDialog {
 /// Requests from widgets that the application object carries out.
 #[derive(Debug, Clone)]
 pub enum AppAction {
-    OpenCollection { conn: ConnId, db: String, coll: String },
-    OpenAggregate { conn: ConnId, db: String, coll: String },
-    OpenShell { conn: ConnId, db: String },
+    OpenCollection {
+        conn: ConnId,
+        db: String,
+        coll: String,
+    },
+    OpenAggregate {
+        conn: ConnId,
+        db: String,
+        coll: String,
+    },
+    OpenShell {
+        conn: ConnId,
+        db: String,
+    },
     Prompt(Prompt),
     Confirm(Confirm),
-    CreateIndex { conn: ConnId, db: String, coll: String },
+    CreateIndex {
+        conn: ConnId,
+        db: String,
+        coll: String,
+    },
     RefreshDatabases(ConnId),
-    RefreshCollections { conn: ConnId, db: String },
+    RefreshCollections {
+        conn: ConnId,
+        db: String,
+    },
     Disconnect(ConnId),
     ShowConnectionManager,
+    /// Remember the result view mode picked for a collection.
+    RememberViewMode {
+        key: String,
+        mode: results::ViewMode,
+    },
+}
+
+/// Settings key under which the view mode of a collection is remembered.
+pub fn view_mode_key(conn: ConnId, db: &str, coll: &str) -> String {
+    format!("{conn}/{db}/{coll}")
 }
 
 #[derive(Default)]

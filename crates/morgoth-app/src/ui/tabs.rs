@@ -8,9 +8,10 @@ use morgoth_core::bson::Bson;
 use morgoth_core::client::FindSpec;
 use morgoth_core::ejson;
 
+use super::completion::Completer;
 use super::doc_editor::{DocEditor, DocEditorResult, ValueEditor, ValueEditorResult};
-use super::results::{ResultAction, ResultView, get_path};
-use super::{AppAction, Ctx, Route, widgets};
+use super::results::{ResultAction, ResultView, ViewMode, get_path};
+use super::{AppAction, Ctx, Route, view_mode_key, widgets};
 use crate::backend::{ConnId, Mutation, Reply, ReqId, Request};
 
 pub struct Tab {
@@ -49,7 +50,7 @@ impl Tab {
             TabKind::Welcome => vec![],
             TabKind::Collection(t) => t.pending.into_iter().chain(t.pending_mutation).collect(),
             TabKind::Aggregate(t) => t.pending.into_iter().collect(),
-            TabKind::Shell(t) => t.pending.into_iter().collect(),
+            TabKind::Shell(t) => t.pending(),
         }
     }
 
@@ -141,7 +142,7 @@ pub struct CollectionTab {
 }
 
 impl CollectionTab {
-    pub fn new(conn: ConnId, db: String, coll: String, page_size: u64) -> Self {
+    pub fn new(conn: ConnId, db: String, coll: String, page_size: u64, mode: ViewMode) -> Self {
         Self {
             conn,
             db,
@@ -153,7 +154,7 @@ impl CollectionTab {
             limit: String::new(),
             page: 0,
             page_size,
-            results: ResultView::default(),
+            results: ResultView::with_mode(mode),
             total: None,
             elapsed: None,
             pending: None,
@@ -457,7 +458,12 @@ impl CollectionTab {
 
         // Result toolbar: view mode, paging, counters.
         ui.horizontal(|ui| {
-            self.results.mode_selector(ui);
+            if self.results.mode_selector(ui) {
+                ctx.actions.push(AppAction::RememberViewMode {
+                    key: view_mode_key(self.conn, &self.db, &self.coll),
+                    mode: self.results.mode,
+                });
+            }
             ui.separator();
             let pages = self.page_count();
             let at_end = pages.is_some_and(|p| self.page + 1 >= p) || (pages.is_none() && (self.results.docs.len() as u64) < self.page_size);
@@ -668,14 +674,14 @@ pub struct AggregateTab {
 }
 
 impl AggregateTab {
-    pub fn new(conn: ConnId, db: String, coll: String) -> Self {
+    pub fn new(conn: ConnId, db: String, coll: String, mode: ViewMode) -> Self {
         Self {
             conn,
             db,
             coll,
             pipeline: "[\n  { $match: {} },\n  { $limit: 100 }\n]".into(),
             max_docs: 1000,
-            results: ResultView::default(),
+            results: ResultView::with_mode(mode),
             pending: None,
             error: None,
             elapsed: None,
@@ -771,7 +777,12 @@ impl AggregateTab {
             widgets::error_label(ui, e);
         }
         ui.horizontal(|ui| {
-            self.results.mode_selector(ui);
+            if self.results.mode_selector(ui) {
+                ctx.actions.push(AppAction::RememberViewMode {
+                    key: view_mode_key(self.conn, &self.db, &self.coll),
+                    mode: self.results.mode,
+                });
+            }
             ui.separator();
             ui.label(format!("{} result(s)", self.results.docs.len()));
             if let Some(d) = self.elapsed {
@@ -795,13 +806,33 @@ impl AggregateTab {
 // Shell tab (mongosh)
 // ---------------------------------------------------------------------------
 
+/// Output of one script run.
+struct ShellEntry {
+    id: u64,
+    stamp: String,
+    script: String,
+    status: String,
+    ok: bool,
+    body: String,
+}
+
 pub struct ShellTab {
     pub conn: ConnId,
     pub db: String,
     script: String,
-    output: String,
+    entries: Vec<ShellEntry>,
+    next_entry: u64,
+    /// Entry to bring into view on the next frame (the newest result).
+    scroll_to: Option<u64>,
     pending: Option<ReqId>,
+    /// Script of the run in flight, recorded in its output entry.
+    running: String,
     history: Vec<String>,
+    completer: Completer,
+    /// Collection names of `colls_db`, for autocomplete.
+    collections: Vec<String>,
+    colls_db: Option<String>,
+    pending_colls: Option<ReqId>,
 }
 
 impl ShellTab {
@@ -809,57 +840,81 @@ impl ShellTab {
         let script = if db.is_empty() {
             "show dbs".to_string()
         } else {
-            "// Ctrl+Enter runs the script with mongosh\ndb.getCollectionNames()".to_string()
+            "// Ctrl+Enter runs the script with mongosh, Ctrl+Space completes\ndb.getCollectionNames()".to_string()
         };
         Self {
             conn,
             db,
             script,
-            output: String::new(),
+            entries: Vec::new(),
+            next_entry: 0,
+            scroll_to: None,
             pending: None,
+            running: String::new(),
             history: Vec::new(),
+            completer: Completer::default(),
+            collections: Vec::new(),
+            colls_db: None,
+            pending_colls: None,
         }
     }
 
+    pub fn pending(&self) -> Vec<ReqId> {
+        self.pending.into_iter().chain(self.pending_colls).collect()
+    }
+
     fn on_response(&mut self, req: ReqId, result: Result<Reply, String>) {
+        if Some(req) == self.pending_colls {
+            self.pending_colls = None;
+            if let Ok(Reply::Collections { db, list }) = result
+                && self.colls_db.as_deref() == Some(db.as_str())
+            {
+                self.collections = list.into_iter().map(|c| c.name).collect();
+                self.collections.sort();
+            }
+            return;
+        }
         if Some(req) != self.pending {
             return;
         }
         self.pending = None;
-        let stamp = chrono::Local::now().format("%H:%M:%S");
+        let script = std::mem::take(&mut self.running);
         match result {
             Ok(Reply::Shell(out)) => {
-                let mut text = format!(
-                    "// [{stamp}] {} in {}\n",
-                    if out.success { "ok" } else { "failed" },
-                    format_duration(out.elapsed)
-                );
-                text.push_str(out.stdout.trim_end());
+                let mut body = out.stdout.trim_end().to_string();
                 if !out.stderr.trim().is_empty() {
-                    if !out.stdout.trim().is_empty() {
-                        text.push('\n');
+                    if !body.is_empty() {
+                        body.push('\n');
                     }
-                    text.push_str(out.stderr.trim_end());
+                    body.push_str(out.stderr.trim_end());
                 }
-                self.push_output(text);
+                let status = format!("{} in {}", if out.success { "ok" } else { "failed" }, format_duration(out.elapsed));
+                self.push_entry(script, status, out.success, body);
             }
-            Ok(Reply::Cancelled) => self.push_output(format!("// [{stamp}] cancelled")),
+            Ok(Reply::Cancelled) => self.push_entry(script, "cancelled".into(), false, String::new()),
             Ok(_) => {}
-            Err(e) => self.push_output(format!("// [{stamp}] error: {e}")),
+            Err(e) => self.push_entry(script, "error".into(), false, e),
         }
     }
 
-    fn push_output(&mut self, text: String) {
-        if !self.output.is_empty() {
-            self.output.push_str("\n\n");
-        }
-        self.output.push_str(&text);
+    fn push_entry(&mut self, script: String, status: String, ok: bool, body: String) {
+        let id = self.next_entry;
+        self.next_entry += 1;
+        self.entries.push(ShellEntry {
+            id,
+            stamp: chrono::Local::now().format("%H:%M:%S").to_string(),
+            script,
+            status,
+            ok,
+            body,
+        });
+        self.scroll_to = Some(id);
         // Keep the buffer bounded.
-        const MAX: usize = 2_000_000;
-        if self.output.len() > MAX {
-            let cut = self.output.len() - MAX;
-            let cut = (cut..self.output.len()).find(|&i| self.output.is_char_boundary(i)).unwrap_or(0);
-            self.output.drain(..cut);
+        const MAX_BYTES: usize = 2_000_000;
+        const MAX_ENTRIES: usize = 200;
+        let mut total: usize = self.entries.iter().map(|e| e.body.len()).sum();
+        while self.entries.len() > 1 && (self.entries.len() > MAX_ENTRIES || total > MAX_BYTES) {
+            total -= self.entries.remove(0).body.len();
         }
     }
 
@@ -873,9 +928,30 @@ impl ShellTab {
         let req = Request::Shell {
             conn: self.conn,
             db: self.db.clone(),
-            script,
+            script: script.clone(),
         };
+        self.running = script;
         self.pending = Some(ctx.send(Route::Tab(tab_id), req));
+    }
+
+    /// Fetch collection names for autocomplete when the database changes.
+    fn refresh_collections(&mut self, ctx: &mut Ctx, tab_id: u64) {
+        let db = if self.db.trim().is_empty() { "test" } else { self.db.trim() };
+        if self.colls_db.as_deref() == Some(db) {
+            return;
+        }
+        if let Some(p) = self.pending_colls.take() {
+            ctx.cancel(p);
+        }
+        self.colls_db = Some(db.to_string());
+        self.collections.clear();
+        self.pending_colls = Some(ctx.send(
+            Route::Tab(tab_id),
+            Request::ListCollections {
+                conn: self.conn,
+                db: db.to_string(),
+            },
+        ));
     }
 
     fn ui(&mut self, ui: &mut Ui, ctx: &mut Ctx, tab_id: u64) {
@@ -903,7 +979,7 @@ impl ShellTab {
                 run = true;
             }
             if ui.button(format!("{} Clear output", icon::BROOM)).clicked() {
-                self.output.clear();
+                self.entries.clear();
             }
             if !self.history.is_empty() {
                 ui.menu_button(format!("{} History", icon::CLOCK_COUNTER_CLOCKWISE), |ui| {
@@ -920,29 +996,56 @@ impl ShellTab {
         if ctx.backend.mongosh.is_none() {
             widgets::error_label(ui, "mongosh not found in PATH. Install MongoDB Shell or set MORGOTHSTUDIO_MONGOSH.");
         }
+        self.refresh_collections(ctx, tab_id);
         egui::Panel::top(id.with("top")).resizable(true).default_size(240.0).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(id.with("script_scroll"))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    widgets::code_editor(ui, editor_id, &mut self.script, "js", 10);
+                    self.completer.show(ui, editor_id, &mut self.script, &self.collections, |ui, text| {
+                        widgets::code_editor_output(ui, editor_id, text, "js", 10)
+                    });
                 });
         });
         if run {
+            self.completer.close();
             self.run(ctx, tab_id, self.script.clone());
         }
         ui.label(RichText::new("Output").strong());
-        egui::ScrollArea::both()
-            .id_salt(id.with("output"))
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.output.as_str())
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-            });
+        let scroll_to = self.scroll_to.take();
+        egui::ScrollArea::both().id_salt(id.with("output")).auto_shrink([false, false]).show(ui, |ui| {
+            if self.entries.is_empty() {
+                ui.label(widgets::muted(ui, "Run a script to see its output here."));
+            }
+            for e in &self.entries {
+                let color = if e.ok { ui.visuals().weak_text_color() } else { ui.visuals().error_fg_color };
+                let first = e
+                    .script
+                    .lines()
+                    .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
+                    .unwrap_or("");
+                let header = ui
+                    .label(
+                        RichText::new(format!("// [{}] {} — {}", e.stamp, e.status, first.chars().take(100).collect::<String>()))
+                            .monospace()
+                            .color(color),
+                    )
+                    .on_hover_text(&e.script);
+                if scroll_to == Some(e.id) {
+                    header.scroll_to_me(Some(egui::Align::TOP));
+                }
+                if !e.body.is_empty() {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut e.body.as_str())
+                            .id(id.with(("entry", e.id)))
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(1)
+                            .code_editor(),
+                    );
+                }
+                ui.add_space(6.0);
+            }
+        });
     }
 }

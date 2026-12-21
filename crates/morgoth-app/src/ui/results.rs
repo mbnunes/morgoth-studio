@@ -99,6 +99,10 @@ pub fn get_path<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
 }
 
 impl ResultView {
+    pub fn with_mode(mode: ViewMode) -> Self {
+        Self { mode, ..Default::default() }
+    }
+
     pub fn set_docs(&mut self, docs: Vec<Document>, first_number: u64) {
         self.docs = docs;
         self.first_number = first_number;
@@ -179,7 +183,9 @@ impl ResultView {
     }
 
     /// Mode selector buttons, drawn by the owner in its result toolbar.
-    pub fn mode_selector(&mut self, ui: &mut Ui) {
+    /// Returns true when the user picked a different mode.
+    pub fn mode_selector(&mut self, ui: &mut Ui) -> bool {
+        let before = self.mode;
         ui.selectable_value(&mut self.mode, ViewMode::Tree, format!("{} Tree", icon::TREE_VIEW));
         ui.selectable_value(&mut self.mode, ViewMode::Table, format!("{} Table", icon::TABLE));
         ui.selectable_value(&mut self.mode, ViewMode::Json, format!("{} JSON", icon::BRACKETS_CURLY));
@@ -192,6 +198,7 @@ impl ResultView {
                 self.collapse_all();
             }
         }
+        self.mode != before
     }
 
     pub fn ui(&mut self, ui: &mut Ui, id: egui::Id, editable: bool) -> Option<ResultAction> {
