@@ -493,6 +493,41 @@ fn coll_ui(ui: &mut Ui, conn: ConnId, db: &str, c: &CollNode, sel: &Selection, c
         if c.indexes.needs_load() {
             loads.push(LoadReq::Indexes(conn, db.to_string(), name.clone()));
         }
+        let count = match &c.indexes {
+            Load::Ready(idx) => idx.len().to_string(),
+            Load::Failed(_) => "!".to_string(),
+            _ => "…".to_string(),
+        };
+        let idx_id = Id::unique(("tree_idx", conn, db, &name));
+        let idx_state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), idx_id, false);
+        let idx_header = idx_state.show_header(ui, |ui| {
+            let r = ui.selectable_label(false, format!("{} Indexes ({count})", icon::LIST_NUMBERS));
+            r.context_menu(|ui| {
+                if ui.button(format!("{} Add Index…", icon::PLUS)).clicked() {
+                    ctx.actions.push(AppAction::CreateIndex {
+                        conn,
+                        db: db.to_string(),
+                        coll: name.clone(),
+                    });
+                }
+                if ui.button(format!("{} Refresh", icon::ARROW_CLOCKWISE)).clicked() {
+                    loads.push(LoadReq::Indexes(conn, db.to_string(), name.clone()));
+                }
+            });
+            r
+        });
+        // Clicking the label (not only the arrow) expands/collapses the list.
+        let (_, label, _) = idx_header.body(|ui| index_list(ui, conn, db, &name, c, ctx));
+        if label.inner.clicked() {
+            let mut st = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), idx_id, false);
+            st.toggle(ui);
+            st.store(ui.ctx());
+        }
+    });
+}
+
+fn index_list(ui: &mut Ui, conn: ConnId, db: &str, name: &str, c: &CollNode, ctx: &mut Ctx) {
+    {
         status_line(ui, &c.indexes);
         if let Load::Ready(idx) = &c.indexes {
             for i in idx {
@@ -526,7 +561,7 @@ fn coll_ui(ui: &mut Ui, conn: ConnId, db: &str, c: &CollNode, sel: &Selection, c
                             conn,
                             op: Mutation::DropIndex {
                                 db: db.to_string(),
-                                coll: name.clone(),
+                                coll: name.to_string(),
                                 name: i.name.clone(),
                             },
                             refresh_db: Some(db.to_string()),
@@ -538,9 +573,9 @@ fn coll_ui(ui: &mut Ui, conn: ConnId, db: &str, c: &CollNode, sel: &Selection, c
                 ctx.actions.push(AppAction::CreateIndex {
                     conn,
                     db: db.to_string(),
-                    coll: name.clone(),
+                    coll: name.to_string(),
                 });
             }
         }
-    });
+    }
 }
