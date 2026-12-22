@@ -833,6 +833,8 @@ pub struct ShellTab {
     collections: Vec<String>,
     colls_db: Option<String>,
     pending_colls: Option<ReqId>,
+    /// Keep earlier outputs instead of replacing them on each run.
+    append_output: bool,
 }
 
 impl ShellTab {
@@ -856,6 +858,7 @@ impl ShellTab {
             collections: Vec::new(),
             colls_db: None,
             pending_colls: None,
+            append_output: false,
         }
     }
 
@@ -898,6 +901,9 @@ impl ShellTab {
     }
 
     fn push_entry(&mut self, script: String, status: String, ok: bool, body: String) {
+        if !self.append_output {
+            self.entries.clear();
+        }
         let id = self.next_entry;
         self.next_entry += 1;
         self.entries.push(ShellEntry {
@@ -981,6 +987,8 @@ impl ShellTab {
             if ui.button(format!("{} Clear output", icon::BROOM)).clicked() {
                 self.entries.clear();
             }
+            ui.checkbox(&mut self.append_output, "Append output")
+                .on_hover_text("Keep the output of earlier runs instead of replacing it");
             if !self.history.is_empty() {
                 ui.menu_button(format!("{} History", icon::CLOCK_COUNTER_CLOCKWISE), |ui| {
                     for h in self.history.iter().rev().take(30) {
