@@ -49,6 +49,22 @@ Needs Rust ≥ 1.88.
 | FreeBSD/GhostBSD | `pkg install rust libxkbcommon mesa-libs libX11` |
 | macOS / Windows | none |
 
+## Releases
+
+Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes a GitHub release with:
+
+| File | Platform |
+|------|----------|
+| `morgothstudio-vX.Y.Z-linux-x86_64.tar.gz` | Linux, glibc ≥ 2.35 (Ubuntu 22.04+) |
+| `morgothstudio-vX.Y.Z-amd64.deb` | Debian/Ubuntu 22.04+ |
+| `morgothstudio-vX.Y.Z-windows-x86_64.zip` | Windows 10/11 |
+| `morgothstudio-vX.Y.Z-freebsd-x86_64.tar.gz` | FreeBSD 14+/GhostBSD (`pkg install libxkbcommon mesa-libs libX11`) |
+| `SHA256SUMS.txt` | checksums |
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
 ## Tests
 
 ```sh

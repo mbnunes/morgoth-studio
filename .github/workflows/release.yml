@@ -1,0 +1,105 @@
+name: Release
+
+# Push a tag like v0.2.0 to build every platform and publish a GitHub release.
+# "Run workflow" (manual) builds the same packages as artifacts, without a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: linux x86_64
+    # Built on the oldest supported Ubuntu so the binary's glibc (2.35) runs on 22.04 and newer.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: GUI build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libwayland-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Package tar.gz
+        run: |
+          name="morgothstudio-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp target/release/morgothstudio README.md assets/morgothstudio.desktop assets/morgothstudio-256.png "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - name: Package .deb
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb -p morgoth-app --no-build --output "dist/morgothstudio-${GITHUB_REF_NAME}-amd64.deb"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+
+  windows:
+    name: windows x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - name: Package zip
+        shell: pwsh
+        run: |
+          $name = "morgothstudio-$env:GITHUB_REF_NAME-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item target/release/morgothstudio.exe, README.md "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
+  freebsd:
+    name: freebsd x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          # Built on 14.x: the binary also runs on FreeBSD 15 and GhostBSD.
+          release: "14.3"
+          usesh: true
+          envs: GITHUB_REF_NAME
+          prepare: pkg install -y rust libxkbcommon mesa-libs libX11 libXcursor libXrandr libXi
+          run: |
+            set -e
+            cargo build --release --locked
+            name="morgothstudio-${GITHUB_REF_NAME}-freebsd-x86_64"
+            mkdir -p "dist/$name"
+            cp target/release/morgothstudio README.md assets/morgothstudio.desktop assets/morgothstudio-256.png "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd
+          path: dist/*.tar.gz
+
+  release:
+    name: publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, freebsd]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

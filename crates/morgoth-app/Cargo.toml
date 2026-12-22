@@ -14,6 +14,21 @@ identifier = "org.morgothstudio.MorgothStudio"
 icon = ["../../assets/morgothstudio-32.png", "../../assets/morgothstudio-128.png", "../../assets/morgothstudio-256.png", "../../assets/morgothstudio-512.png"]
 category = "Developer Tool"
 
+[package.metadata.deb]
+name = "morgothstudio"
+maintainer = "MorgothStudio contributors"
+section = "database"
+extended-description = "Native, cross-platform MongoDB GUI: connection tree, query editor, document CRUD and a mongosh shell."
+# winit/glow load the X11/Wayland/GL libraries at runtime, so dpkg-shlibdeps cannot see them.
+depends = "$auto, libxkbcommon0, libgl1, libx11-6, libxcursor1, libxrandr2, libxi6, libwayland-client0"
+recommends = "mongodb-mongosh"
+assets = [
+    ["target/release/morgothstudio", "usr/bin/", "755"],
+    ["../../assets/morgothstudio.desktop", "usr/share/applications/", "644"],
+    ["../../assets/morgothstudio-256.png", "usr/share/icons/hicolor/256x256/apps/morgothstudio.png", "644"],
+    ["../../assets/morgothstudio.svg", "usr/share/icons/hicolor/scalable/apps/morgothstudio.svg", "644"],
+]
+
 [build-dependencies]
 winresource = "0.1"
 
