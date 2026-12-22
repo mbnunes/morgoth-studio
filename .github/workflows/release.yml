@@ -72,11 +72,12 @@ jobs:
     name: freebsd ${{ matrix.major }} x86_64
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         # One package per major version: pkg only installs packages built for
         # the running major (FreeBSD:14 / FreeBSD:15; GhostBSD follows 15).
         include:
-          - { major: "14", release: "14.3" }
+          - { major: "14", release: "14.5" }
           - { major: "15", release: "15.1" }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
