@@ -305,7 +305,8 @@ async fn execute(req: Request, sessions: &Sessions, mongosh: Option<&std::path::
             let Some(sh) = mongosh else {
                 anyhow::bail!("mongosh was not found. Install it (https://www.mongodb.com/try/download/shell) or set MORGOTHSTUDIO_MONGOSH to its path.");
             };
-            Reply::Shell(shell::run_mongosh(sh, &profile.to_uri(true), &db, &script, Duration::from_secs(600)).await?)
+            let uri = zeroize::Zeroizing::new(profile.to_uri(true));
+            Reply::Shell(shell::run_mongosh(sh, &uri, &db, &script, Duration::from_secs(600)).await?)
         }
         Request::Cancel { .. } => Reply::Cancelled,
     })

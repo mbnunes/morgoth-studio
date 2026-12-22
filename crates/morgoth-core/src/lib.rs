@@ -3,6 +3,8 @@
 pub mod client;
 pub mod connection;
 pub mod ejson;
+pub mod password;
+pub mod secrets;
 pub mod shell;
 pub mod store;
 

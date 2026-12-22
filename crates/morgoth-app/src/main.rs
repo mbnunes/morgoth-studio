@@ -2,6 +2,7 @@
 
 mod app;
 mod backend;
+mod secrets;
 mod ui;
 
 fn main() -> eframe::Result<()> {

@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::password::Password;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ConnectionKind {
     /// Standalone server or mongos.
@@ -124,7 +126,7 @@ pub struct ConnectionProfile {
     pub save_password: bool,
     /// Never written to the profiles file (see [`crate::store`]).
     #[serde(skip)]
-    pub password: String,
+    pub password: Password,
 
     pub tls: TlsSettings,
 
@@ -152,7 +154,7 @@ impl Default for ConnectionProfile {
             username: String::new(),
             auth_db: "admin".into(),
             save_password: false,
-            password: String::new(),
+            password: Password::default(),
             tls: TlsSettings::default(),
             default_db: String::new(),
             app_name: "MorgothStudio".into(),
@@ -227,11 +229,11 @@ impl ConnectionProfile {
             uri.push_str(&hosts.join(","));
         }
         uri.push('/');
-        uri.push_str(&self.default_db);
+        uri.push_str(&percent_encode(&self.default_db));
 
         let mut opts: Vec<String> = Vec::new();
         if self.kind == ConnectionKind::ReplicaSet && !self.replica_set.is_empty() {
-            opts.push(format!("replicaSet={}", self.replica_set));
+            opts.push(format!("replicaSet={}", percent_encode(&self.replica_set)));
         }
         if self.kind == ConnectionKind::Standalone && self.direct_connection {
             opts.push("directConnection=true".into());
@@ -326,7 +328,7 @@ impl ConnectionProfile {
             let (u, p) = ui.split_once(':').unwrap_or((ui, ""));
             self.username = percent_decode(u);
             if !p.is_empty() {
-                self.password = percent_decode(p);
+                self.password = percent_decode(p).into();
             }
             self.auth = AuthMode::Default;
         }
@@ -392,6 +394,67 @@ impl ConnectionProfile {
         Ok(())
     }
 
+    /// In URI mode, move a password written inside the connection string
+    /// (`user:secret@host`) to [`Self::password`], so the URI that gets saved
+    /// to disk never contains it. Returns true when one was found.
+    pub fn take_uri_password(&mut self) -> bool {
+        let Some((scheme, rest)) = self.uri.split_once("://") else { return false };
+        let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let Some(at) = authority.rfind('@') else { return false };
+        let Some((user, pw)) = authority[..at].split_once(':') else { return false };
+        let password = Password::from(percent_decode(pw));
+        let stripped = format!("{scheme}://{user}{}", &rest[at..]);
+        self.uri = stripped;
+        self.password = password;
+        true
+    }
+
+    /// Reject settings that would build a broken or unsafe connection string.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.use_uri {
+            for h in self.hosts.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
+                let ok = h
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']' | '%'));
+                if !ok {
+                    return Err(format!("Invalid host '{h}': use host:port, one per line"));
+                }
+            }
+        }
+        let f = UriFacts::parse(&self.to_uri(false));
+        if f.mechanism_is_plain() && !f.tls() && !f.all_local() {
+            return Err("LDAP (PLAIN) authentication sends the password in clear text: enable TLS to use it with a remote server".into());
+        }
+        Ok(())
+    }
+
+    /// Human-readable risks of the current settings, shown in the editor.
+    pub fn security_warnings(&self) -> Vec<String> {
+        let f = UriFacts::parse(&self.to_uri(false));
+        let mut out = Vec::new();
+        if f.tls() {
+            let insecure = [
+                "tlsinsecure",
+                "tlsallowinvalidcertificates",
+                "sslallowinvalidcertificates",
+                "tlsallowinvalidhostnames",
+                "sslallowinvalidhostnames",
+            ]
+            .iter()
+            .any(|k| f.opt(k) == Some("true"));
+            if insecure {
+                out.push("TLS certificate validation is disabled: a man-in-the-middle could read the traffic and capture credentials.".into());
+            }
+        } else if !f.all_local() {
+            out.push("TLS is off for a remote server: queries and data travel unencrypted.".into());
+            if f.mechanism_is_plain() {
+                out.push("LDAP (PLAIN) without TLS would send the password in clear text; the connection will be refused.".into());
+            }
+        }
+        out
+    }
+
     /// Short "host:port" summary for the connection list.
     pub fn summary(&self) -> String {
         if self.use_uri {
@@ -407,9 +470,144 @@ impl ConnectionProfile {
     }
 }
 
+/// The parts of a connection string that matter for the security checks.
+struct UriFacts {
+    srv: bool,
+    hosts: Vec<String>,
+    /// Lower-cased option names and values, in order.
+    opts: Vec<(String, String)>,
+}
+
+impl UriFacts {
+    fn parse(uri: &str) -> Self {
+        let (scheme, rest) = uri.split_once("://").unwrap_or(("mongodb", uri));
+        let (main, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let authority = main.split('/').next().unwrap_or("");
+        let hosts = authority.rsplit('@').next().unwrap_or("");
+        Self {
+            srv: scheme == "mongodb+srv",
+            hosts: hosts.split(',').filter(|h| !h.is_empty()).map(|h| h.to_ascii_lowercase()).collect(),
+            opts: query
+                .split('&')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    (k.to_ascii_lowercase(), percent_decode(v).to_ascii_lowercase())
+                })
+                .collect(),
+        }
+    }
+
+    fn opt(&self, key: &str) -> Option<&str> {
+        self.opts.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn tls(&self) -> bool {
+        match self.opt("tls").or_else(|| self.opt("ssl")) {
+            Some(v) => v == "true",
+            None => self.srv,
+        }
+    }
+
+    fn mechanism_is_plain(&self) -> bool {
+        self.opt("authmechanism") == Some("plain")
+    }
+
+    fn all_local(&self) -> bool {
+        !self.srv && !self.hosts.is_empty() && self.hosts.iter().all(|h| is_local_host(h))
+    }
+}
+
+fn is_local_host(h: &str) -> bool {
+    if h.ends_with(".sock") || h.contains("%2f") {
+        return true; // Unix domain socket
+    }
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        h.split(':').next().unwrap_or("")
+    };
+    name == "localhost" || name.starts_with("127.") || name == "::1"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uri_password_is_moved_out() {
+        let mut p = ConnectionProfile {
+            use_uri: true,
+            uri: "mongodb://bob:s%3Acret@h1:27017/db?tls=true".into(),
+            ..Default::default()
+        };
+        assert!(p.take_uri_password());
+        assert_eq!(p.uri, "mongodb://bob@h1:27017/db?tls=true");
+        assert_eq!(p.password, "s:cret");
+        assert_eq!(p.to_uri(true), "mongodb://bob:s%3Acret@h1:27017/db?tls=true");
+        assert!(!p.take_uri_password());
+    }
+
+    #[test]
+    fn fields_cannot_inject_options() {
+        let p = ConnectionProfile {
+            kind: ConnectionKind::ReplicaSet,
+            replica_set: "rs0&tlsAllowInvalidCertificates=true".into(),
+            default_db: "db?tls=false".into(),
+            app_name: String::new(),
+            connect_timeout_ms: 0,
+            server_selection_timeout_ms: 0,
+            ..Default::default()
+        };
+        let uri = p.to_uri(true);
+        assert!(!uri.contains("&tlsAllowInvalidCertificates") && !uri.contains("?tls=false"), "{uri}");
+        let bad = ConnectionProfile {
+            hosts: vec!["evil/?tls=false".into()],
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn plain_without_tls_is_refused_for_remote_hosts() {
+        let mut p = ConnectionProfile {
+            auth: AuthMode::Ldap,
+            username: "u".into(),
+            hosts: vec!["db.example.com:27017".into()],
+            ..Default::default()
+        };
+        assert!(p.validate().is_err());
+        assert!(!p.security_warnings().is_empty());
+        p.tls.enabled = true;
+        assert!(p.validate().is_ok());
+        assert!(p.security_warnings().is_empty());
+        p.tls.allow_invalid_certificates = true;
+        assert_eq!(p.security_warnings().len(), 1);
+        p.tls.enabled = false;
+        p.hosts = vec!["localhost:27017".into()];
+        assert!(p.validate().is_ok());
+        assert!(p.security_warnings().is_empty());
+    }
+
+    #[test]
+    fn extra_options_are_checked_too() {
+        let p = ConnectionProfile {
+            hosts: vec!["db.example.com".into()],
+            tls: TlsSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            extra_options: "tlsInsecure=true".into(),
+            ..Default::default()
+        };
+        assert_eq!(p.security_warnings().len(), 1);
+        let srv = ConnectionProfile {
+            use_uri: true,
+            uri: "mongodb+srv://u@cluster.example.net/?tls=false".into(),
+            ..Default::default()
+        };
+        assert!(!srv.security_warnings().is_empty());
+    }
 
     #[test]
     fn builds_basic_uri() {

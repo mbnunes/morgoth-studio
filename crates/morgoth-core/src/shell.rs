@@ -2,6 +2,13 @@
 //!
 //! The script is executed with `mongosh --quiet --eval`, which prints the
 //! value of the last expression the same way the interactive shell does.
+//!
+//! The connection string (with the password) is never put on the command
+//! line, where any local user could read it with `ps`: it is handed over in
+//! an environment variable, which only the same user (and root) can read,
+//! and mongosh connects with `connect(process.env…)` from a first `--eval`.
+//! The user's script itself is still passed as an argument, because only
+//! `--eval` understands shell helpers such as `use` and `show`.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -64,12 +71,28 @@ pub fn uri_with_db(uri: &str, db: &str) -> String {
     out
 }
 
+/// Environment variable that carries the connection string to mongosh.
+const URI_ENV: &str = "MORGOTHSTUDIO_MONGOSH_URI";
+
+/// Arguments for mongosh, without any secret in them.
+fn mongosh_args(script: &str) -> Vec<String> {
+    vec![
+        "--quiet".into(),
+        "--norc".into(),
+        "--nodb".into(),
+        "--eval".into(),
+        format!("db = connect(process.env.{URI_ENV}); delete process.env.{URI_ENV}; undefined"),
+        "--eval".into(),
+        script.to_string(),
+    ]
+}
+
 /// Run a script and capture its output. Dropping the future kills mongosh.
 pub async fn run_mongosh(mongosh: &Path, uri: &str, db: &str, script: &str, timeout: Duration) -> Result<ShellOutput> {
     let start = Instant::now();
-    let uri = uri_with_db(uri, db);
+    let uri = zeroize::Zeroizing::new(uri_with_db(uri, db));
     let mut cmd = tokio::process::Command::new(mongosh);
-    cmd.arg("--quiet").arg("--norc").arg(&uri).arg("--eval").arg(script);
+    cmd.args(mongosh_args(script)).env(URI_ENV, uri.as_str());
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     cmd.env("NO_COLOR", "1").env("MONGOSH_NO_UPDATE_CHECK", "1");
     #[cfg(windows)]
@@ -128,6 +151,13 @@ mod tests {
         assert_eq!(uri_with_db("mongodb://h:1/?tls=true", "app"), "mongodb://h:1/app?tls=true");
         assert_eq!(uri_with_db("mongodb://u:p@h:1/old", "new"), "mongodb://u:p@h:1/new");
         assert_eq!(uri_with_db("mongodb://h", "x"), "mongodb://h/x");
+    }
+
+    #[test]
+    fn uri_never_on_command_line() {
+        let args = mongosh_args("db.x.find()");
+        assert!(args.iter().all(|a| !a.contains("mongodb://")));
+        assert_eq!(args.last().unwrap(), "db.x.find()");
     }
 
     #[test]

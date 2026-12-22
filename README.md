@@ -101,14 +101,31 @@ Saved connections are kept in `connections.json` in the platform config director
 - macOS: `~/Library/Application Support/org.MorgothStudio.MorgothStudio`
 - Windows: `%APPDATA%\MorgothStudio\MorgothStudio\config`
 
-Saved passwords go in a separate `secrets.json`. On Unix it gets mode 0600. It is **not**
-encrypted.
+On Unix the directory is kept at mode 0700 and the files at 0600. `connections.json` never
+contains passwords — a password typed inside a connection string is moved out of it on save.
+
+## Security
+
+- **Saved passwords** ("Save password") go to the operating system's credential store:
+  Windows Credential Manager, macOS Keychain, or the Secret Service (GNOME Keyring, KWallet,
+  KeePassXC…) on Linux and FreeBSD.
+- When no credential store is running, they go to `vault.json`, encrypted with
+  XChaCha20-Poly1305 under a key derived from a **master password** with Argon2id (64 MiB,
+  3 passes). The master password is never stored; forgetting it loses only the saved passwords.
+- Passwords that version 0.1.0 kept in plain text (`secrets.json`, or inside a saved URI) are
+  moved to the safe store on first start, and the plain-text file is overwritten and deleted.
+- **Shell**: the connection string reaches `mongosh` through an environment variable, never its
+  command line, so other local users cannot read it with `ps`. The script text itself is still an
+  argument: avoid typing secrets (e.g. `createUser({pwd: …})`) on multi-user machines.
+- LDAP (PLAIN) authentication is refused without TLS on remote servers, since it would send the
+  password in clear text. The connection editor warns about unencrypted remote connections and
+  disabled certificate checks, including ones set through "Extra URI options".
+- Release binaries come with `SHA256SUMS.txt` and signed build provenance:
+  `gh attestation verify <file> -R mbnunes/morgoth-studio`.
 
 Set `MORGOTHSTUDIO_CONFIG_DIR` to use another location. Set `MORGOTHSTUDIO_LOG=debug` to get logs.
 
 ## Known limitations / roadmap
 
-- **Shell**: needs an external `mongosh`. When it runs, the connection string (including the
-  password) is passed on its command line. An embedded JS engine is planned as a fallback.
-- **Not yet available**: SSH tunnels, import/export (JSON/CSV), a visual query builder, and
-  OS-keyring storage for passwords.
+- **Shell**: needs an external `mongosh`. An embedded JS engine is planned as a fallback.
+- **Not yet available**: SSH tunnels, import/export (JSON/CSV) and a visual query builder.

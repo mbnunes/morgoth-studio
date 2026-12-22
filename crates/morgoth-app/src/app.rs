@@ -7,10 +7,12 @@ use egui_dock::{DockArea, DockState, TabViewer};
 use egui_phosphor::regular as icon;
 use morgoth_core::connection::ConnectionProfile;
 use morgoth_core::ejson;
+use morgoth_core::password::Password;
 use morgoth_core::store::ProfileStore;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{Backend, ConnId, Mutation, Reply, ReqId, Request};
+use crate::secrets::{Cmd, Event, Secrets};
 use crate::ui::conn_dialogs::{ConnManager, ManagerAction};
 use crate::ui::results::ViewMode;
 use crate::ui::tabs::{AggregateTab, CollectionTab, ShellTab, Tab, TabKind};
@@ -73,6 +75,23 @@ pub struct MorgothApp {
     index_dialog: Option<IndexDialog>,
     show_about: bool,
     applied_theme: Option<(Theme, f32)>,
+    secrets: Secrets,
+    /// `save_password` of each profile as of the last save, to know which
+    /// stored passwords must be deleted.
+    saved_flags: HashMap<ConnId, bool>,
+    /// Passwords last sent to the secret store, to skip redundant writes.
+    stored: HashMap<ConnId, Password>,
+    vault_dialog: Option<VaultDialog>,
+}
+
+/// Master password prompt for the encrypted vault.
+#[derive(Default)]
+struct VaultDialog {
+    exists: bool,
+    master: Password,
+    confirm: Password,
+    error: Option<String>,
+    busy: bool,
 }
 
 impl MorgothApp {
@@ -84,13 +103,40 @@ impl MorgothApp {
         let settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
         let store = ProfileStore::default_location();
         let mut status = Status::default();
-        let profiles = match store.load() {
-            Ok(p) => p,
+        let (mut profiles, uri_passwords) = match store.load() {
+            Ok(l) => (l.profiles, l.uri_passwords),
             Err(e) => {
                 status.error(format!("Could not load saved connections: {e:#}"));
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
+        let secrets = Secrets::start(store.vault_path(), cc.egui_ctx.clone());
+        // Move passwords that older versions left in plain text to the safe store.
+        let legacy = store.legacy_secrets();
+        let mut migrate: Vec<(ConnId, Password)> = Vec::new();
+        for p in &mut profiles {
+            if uri_passwords.contains(&p.id) {
+                migrate.push((p.id, p.password.clone()));
+            } else if p.save_password
+                && let Some(pw) = legacy.get(&p.id)
+            {
+                p.password = pw.clone();
+                migrate.push((p.id, pw.clone()));
+            }
+        }
+        if !migrate.is_empty() || !legacy.is_empty() {
+            secrets.send(Cmd::Migrate(migrate));
+        }
+        let to_load: Vec<ConnId> = profiles.iter().filter(|p| p.save_password && p.password.is_empty()).map(|p| p.id).collect();
+        if !to_load.is_empty() {
+            secrets.send(Cmd::Load(to_load));
+        }
+        let saved_flags = profiles.iter().map(|p| (p.id, p.save_password)).collect();
+        let stored = profiles
+            .iter()
+            .filter(|p| p.save_password && !p.password.is_empty())
+            .map(|p| (p.id, p.password.clone()))
+            .collect();
         let backend = Backend::start(cc.egui_ctx.clone());
         let manager = ConnManager::opened();
         Self {
@@ -110,6 +156,55 @@ impl MorgothApp {
             index_dialog: None,
             show_about: false,
             applied_theme: None,
+            secrets,
+            saved_flags,
+            stored,
+            vault_dialog: None,
+        }
+    }
+
+    fn process_secret_events(&mut self) {
+        for ev in self.secrets.poll() {
+            match ev {
+                Event::Ready(_) => {}
+                Event::Loaded(found) => {
+                    for (id, pw) in found {
+                        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id)
+                            && p.password.is_empty()
+                        {
+                            p.password = pw.clone();
+                        }
+                        self.stored.insert(id, pw);
+                    }
+                }
+                Event::NeedVault { exists } => {
+                    if self.vault_dialog.is_none() {
+                        self.vault_dialog = Some(VaultDialog { exists, ..Default::default() });
+                    }
+                }
+                Event::Unlocked => {
+                    self.vault_dialog = None;
+                    self.status.info("Saved passwords unlocked");
+                }
+                Event::UnlockFailed(e) => {
+                    if let Some(d) = &mut self.vault_dialog {
+                        d.busy = false;
+                        d.error = Some(e);
+                    }
+                }
+                Event::Migrated => {
+                    // The passwords are safe now: drop the plain-text copies.
+                    let mut res = self.store.remove_legacy_secrets();
+                    if res.is_ok() {
+                        res = self.store.save(&self.profiles);
+                    }
+                    match res {
+                        Ok(()) => self.status.info("Saved passwords were moved out of plain-text files"),
+                        Err(e) => self.status.error(format!("Could not remove old plain-text passwords: {e:#}")),
+                    }
+                }
+                Event::Error(e) => self.status.error(e),
+            }
         }
     }
 
@@ -127,9 +222,27 @@ impl MorgothApp {
     }
 
     fn save_profiles(&mut self) {
+        for p in &mut self.profiles {
+            p.take_uri_password();
+        }
         if let Err(e) = self.store.save(&self.profiles) {
             self.status.error(format!("Could not save connections: {e:#}"));
         }
+        // Passwords go to the keyring / vault, never to connections.json.
+        for p in &self.profiles {
+            if p.save_password && !p.password.is_empty() && self.stored.get(&p.id) != Some(&p.password) {
+                self.secrets.send(Cmd::Set(p.id, p.password.clone()));
+                self.stored.insert(p.id, p.password.clone());
+            }
+        }
+        let now: HashMap<ConnId, bool> = self.profiles.iter().map(|p| (p.id, p.save_password)).collect();
+        for (id, was_saved) in &self.saved_flags {
+            if *was_saved && !now.get(id).copied().unwrap_or(false) {
+                self.secrets.send(Cmd::Delete(*id));
+                self.stored.remove(id);
+            }
+        }
+        self.saved_flags = now;
     }
 
     fn conn_names(&self) -> HashMap<ConnId, String> {
@@ -491,7 +604,84 @@ impl MorgothApp {
         });
     }
 
+    fn vault_dialog(&mut self, ectx: &egui::Context) {
+        let Some(d) = &mut self.vault_dialog else { return };
+        let mut close = false;
+        egui::Modal::new(Id::unique("vault")).show(ectx, |ui| {
+            ui.set_max_width(420.0);
+            if d.exists {
+                ui.heading(format!("{} Unlock saved passwords", icon::LOCK_KEY));
+                ui.label("Your saved passwords are in an encrypted vault. Enter the master password to use them.");
+            } else {
+                ui.heading(format!("{} Protect saved passwords", icon::LOCK_KEY));
+                ui.label(
+                    "No system keyring (Secret Service / KWallet / Credential Manager) is available, so saved \
+                     passwords are kept in a file encrypted with a master password (Argon2id + XChaCha20-Poly1305).",
+                );
+                ui.label(widgets::muted(
+                    ui,
+                    "The master password is never stored: if you forget it, the saved passwords are lost (connections are kept).",
+                ));
+            }
+            ui.add_space(6.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut *d.master)
+                    .password(true)
+                    .hint_text("Master password")
+                    .desired_width(f32::INFINITY),
+            );
+            if !d.busy && d.master.is_empty() && !r.has_focus() {
+                r.request_focus();
+            }
+            let mut enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if !d.exists {
+                let r2 = ui.add(
+                    egui::TextEdit::singleline(&mut *d.confirm)
+                        .password(true)
+                        .hint_text("Repeat the master password")
+                        .desired_width(f32::INFINITY),
+                );
+                enter = r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
+            if let Some(e) = &d.error {
+                widgets::error_label(ui, e);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if d.busy {
+                    ui.spinner();
+                    ui.label("Deriving key…");
+                    return;
+                }
+                let label = if d.exists { "Unlock" } else { "Create vault" };
+                if ui.button(RichText::new(label).strong()).clicked() || enter {
+                    if !d.exists && d.master != d.confirm {
+                        d.error = Some("The passwords do not match".into());
+                    } else if !d.exists && d.master.chars().count() < morgoth_core::secrets::MIN_MASTER_LEN {
+                        d.error = Some(format!("Use at least {} characters", morgoth_core::secrets::MIN_MASTER_LEN));
+                    } else {
+                        d.error = None;
+                        d.busy = true;
+                        let master = std::mem::take(&mut d.master);
+                        d.confirm = Password::default();
+                        self.secrets.send(if d.exists { Cmd::Unlock(master) } else { Cmd::Create(master) });
+                    }
+                }
+                let skip = if d.exists { "Skip" } else { "Don't save passwords now" };
+                if ui.button(skip).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.vault_dialog = None;
+            self.status.info("Saved passwords are locked: you will be asked for connection passwords");
+        }
+    }
+
     fn dialogs(&mut self, ectx: &egui::Context) {
+        self.vault_dialog(ectx);
+        self.manager.secrets_label = self.secrets.label();
         // Connection manager / editor.
         let names = self.conn_names();
         let mut actions = Vec::new();
@@ -688,7 +878,7 @@ impl MorgothApp {
         let value = p.value.trim().to_string();
         match p.kind {
             PromptKind::Password { mut profile } => {
-                profile.password = p.value;
+                profile.password = Password::new(p.value);
                 self.connect(*profile);
             }
             PromptKind::CreateCollection { conn, db } => {
@@ -769,6 +959,7 @@ impl TabViewer for Viewer<'_, '_> {
 impl eframe::App for MorgothApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_theme(ctx);
+        self.process_secret_events();
         self.process_responses();
     }
 

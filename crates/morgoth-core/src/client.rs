@@ -67,8 +67,9 @@ pub struct QueryResult {
 
 /// Connect and verify the connection with a `ping`.
 pub async fn connect(profile: &ConnectionProfile) -> Result<(Client, ServerInfo)> {
-    let uri = profile.to_uri(true);
-    let opts = ClientOptions::parse(&uri).await.context("invalid connection string")?;
+    profile.validate().map_err(|e| anyhow!(e))?;
+    let uri = zeroize::Zeroizing::new(profile.to_uri(true));
+    let opts = ClientOptions::parse(uri.as_str()).await.context("invalid connection string")?;
     let client = Client::with_options(opts).context("creating client")?;
     let info = server_info(&client).await?;
     Ok((client, info))

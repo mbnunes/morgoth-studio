@@ -75,6 +75,8 @@ pub struct ConnManager {
     selected: Option<Uuid>,
     pub editor: Option<ConnEditor>,
     confirm_delete: Option<Uuid>,
+    /// Where "Save password" keeps passwords, for the tooltip.
+    pub secrets_label: &'static str,
 }
 
 pub enum ManagerAction {
@@ -237,6 +239,7 @@ impl ConnManager {
     }
 
     fn editor_window(&mut self, ectx: &Context, profiles: &mut Vec<ConnectionProfile>, ctx: &mut Ctx, actions: &mut Vec<ManagerAction>) {
+        let secrets_label = self.secrets_label;
         let ed = self.editor.as_mut().unwrap();
         let mut open = true;
         let mut close = false;
@@ -297,6 +300,9 @@ impl ConnManager {
                         }
                         TestState::Failed(e) => widgets::error_label(ui, e),
                     }
+                    for w in ed.profile.security_warnings() {
+                        ui.label(RichText::new(format!("{} {w}", icon::WARNING)).color(ui.visuals().warn_fg_color));
+                    }
                     if let Some(e) = &ed.error {
                         widgets::error_label(ui, e);
                     }
@@ -309,10 +315,14 @@ impl ConnManager {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(RichText::new(format!("{} Save", icon::FLOPPY_DISK)).strong()).clicked() {
                                 ed.sync_hosts();
+                                // A password typed inside the URI is kept apart from it.
+                                ed.profile.take_uri_password();
                                 if ed.profile.name.trim().is_empty() {
                                     ed.error = Some("Name cannot be empty".into());
                                 } else if ed.profile.use_uri && !(ed.profile.uri.starts_with("mongodb://") || ed.profile.uri.starts_with("mongodb+srv://")) {
                                     ed.error = Some("The URI must start with mongodb:// or mongodb+srv://".into());
+                                } else if let Err(e) = ed.profile.validate() {
+                                    ed.error = Some(e);
                                 } else {
                                     match profiles.iter_mut().find(|p| p.id == ed.profile.id) {
                                         Some(p) => *p = ed.profile.clone(),
@@ -331,7 +341,7 @@ impl ConnManager {
                 });
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match ed.tab {
                     EditorTab::Server => server_tab(ui, ed, manual),
-                    EditorTab::Auth => auth_tab(ui, ed, manual),
+                    EditorTab::Auth => auth_tab(ui, ed, manual, secrets_label),
                     EditorTab::Tls => tls_tab(ui, ed, manual),
                     EditorTab::Advanced => advanced_tab(ui, ed, manual),
                     EditorTab::Uri => uri_tab(ui, ed),
@@ -367,7 +377,7 @@ fn server_tab(ui: &mut Ui, ed: &mut ConnEditor, manual: bool) {
         );
         ui.label(widgets::muted(
             ui,
-            "If the URI has a user but no password, put the password on the Authentication tab.",
+            "A password typed in the URI is moved to the Authentication tab when you save, and is never written inside the URI.",
         ));
         return;
     }
@@ -442,15 +452,17 @@ fn server_tab(ui: &mut Ui, ed: &mut ConnEditor, manual: bool) {
     });
 }
 
-fn auth_tab(ui: &mut Ui, ed: &mut ConnEditor, manual: bool) {
+fn auth_tab(ui: &mut Ui, ed: &mut ConnEditor, manual: bool, secrets_label: &str) {
     egui::Grid::new("auth_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
         if manual {
             ui.label("Mode");
-            egui::ComboBox::from_id_salt("auth_mode").selected_text(ed.profile.auth.label()).show_ui(ui, |ui| {
-                for m in AuthMode::ALL {
-                    ui.selectable_value(&mut ed.profile.auth, m, m.label());
-                }
-            });
+            egui::ComboBox::from_id_salt("auth_mode")
+                .selected_text(ed.profile.auth.label())
+                .show_ui(ui, |ui| {
+                    for m in AuthMode::ALL {
+                        ui.selectable_value(&mut ed.profile.auth, m, m.label());
+                    }
+                });
             ui.end_row();
             if ed.profile.auth != AuthMode::None {
                 ui.label("User name");
@@ -462,7 +474,11 @@ fn auth_tab(ui: &mut Ui, ed: &mut ConnEditor, manual: bool) {
         if needs_pw {
             ui.label("Password");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut ed.profile.password).password(!ed.show_password).desired_width(240.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut *ed.profile.password)
+                        .password(!ed.show_password)
+                        .desired_width(240.0),
+                );
                 let eye = if ed.show_password { icon::EYE_SLASH } else { icon::EYE };
                 if ui.button(eye).clicked() {
                     ed.show_password = !ed.show_password;
@@ -470,9 +486,8 @@ fn auth_tab(ui: &mut Ui, ed: &mut ConnEditor, manual: bool) {
             });
             ui.end_row();
             ui.label("");
-            ui.checkbox(&mut ed.profile.save_password, "Save password").on_hover_text(
-                "Stored in secrets.json in the configuration directory with owner-only permissions (not encrypted).\nIf unchecked you will be asked for it on connect.",
-            );
+            ui.checkbox(&mut ed.profile.save_password, "Save password")
+                .on_hover_text(format!("{secrets_label}\nIf unchecked you will be asked for it on connect."));
             ui.end_row();
         }
         if manual && matches!(ed.profile.auth, AuthMode::Default | AuthMode::ScramSha1 | AuthMode::ScramSha256) {
@@ -559,8 +574,10 @@ fn uri_tab(ui: &mut Ui, ed: &mut ConnEditor) {
             .desired_width(f32::INFINITY)
             .interactive(true),
     );
-    if ui.button(format!("{} Copy (with password)", icon::COPY)).clicked() {
-        ui.ctx().copy_text(ed.profile.to_uri(true));
+    // Copied without the password: clipboard managers keep a history that
+    // any application can read.
+    if ui.button(format!("{} Copy (password hidden)", icon::COPY)).clicked() {
+        ui.ctx().copy_text(ed.profile.to_uri(false));
     }
     ui.add_space(12.0);
     ui.separator();
