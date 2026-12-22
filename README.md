@@ -58,12 +58,27 @@ Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`, which publishes a G
 | `morgothstudio-vX.Y.Z-linux-x86_64.tar.gz` | Linux, glibc ≥ 2.35 (Ubuntu 22.04+) |
 | `morgothstudio-vX.Y.Z-amd64.deb` | Debian/Ubuntu 22.04+ |
 | `morgothstudio-vX.Y.Z-windows-x86_64.zip` | Windows 10/11 |
-| `morgothstudio-vX.Y.Z-freebsd-x86_64.tar.gz` | FreeBSD 14+/GhostBSD (`pkg install libxkbcommon mesa-libs libX11`) |
+| `morgothstudio-vX.Y.Z-freebsd14-amd64.pkg` | FreeBSD 14.x: `pkg add ./morgothstudio-…pkg` (pulls in its dependencies) |
+| `morgothstudio-vX.Y.Z-freebsd15-amd64.pkg` | FreeBSD 15.x / GhostBSD |
+| `morgothstudio-vX.Y.Z-freebsd{14,15}-x86_64.tar.gz` | the bare FreeBSD binary (`pkg install libxkbcommon libglvnd libX11 libXcursor libXi libXrandr wayland`) |
+| `morgothstudio-port-vX.Y.Z.tar.gz` | the finished FreeBSD port, ready to submit (see below) |
 | `SHA256SUMS.txt` | checksums |
 
 ```sh
 git tag v0.1.0 && git push origin v0.1.0
 ```
+
+### FreeBSD / GhostBSD port
+
+The port lives in `packaging/freebsd/databases/morgothstudio` (`USES=cargo`, sources from the
+GitHub tag). The FreeBSD packages are built from it with `make package`, so what is published is
+exactly what the ports tree would build. `packaging/freebsd/build-port.sh VERSION OUTDIR` fills in
+`Makefile.crates` and `distinfo`, then runs `stage-qa`, `check-plist`, `package` and `portlint`.
+Set `LOCAL_SOURCE=$PWD` to try it on the working tree before tagging.
+
+To submit a new version, unpack `morgothstudio-port-vX.Y.Z.tar.gz` into `databases/morgothstudio`
+of a ports checkout and send it to the FreeBSD Bugzilla (new port: *Ports & Packages → Individual
+Port(s)*). For GhostBSD, open a pull request against `ghostbsd/ghostbsd-ports`.
 
 ## Tests
 

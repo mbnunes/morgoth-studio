@@ -33,7 +33,7 @@ jobs:
         run: |
           name="morgothstudio-${GITHUB_REF_NAME}-linux-x86_64"
           mkdir -p "dist/$name"
-          cp target/release/morgothstudio README.md assets/morgothstudio.desktop assets/morgothstudio-256.png "dist/$name/"
+          cp target/release/morgothstudio README.md LICENSE-MIT LICENSE-APACHE assets/morgothstudio.desktop assets/morgothstudio-256.png "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - name: Package .deb
         run: |
@@ -61,7 +61,7 @@ jobs:
         run: |
           $name = "morgothstudio-$env:GITHUB_REF_NAME-windows-x86_64"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item target/release/morgothstudio.exe, README.md "dist/$name/"
+          Copy-Item target/release/morgothstudio.exe, README.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -69,29 +69,48 @@ jobs:
           path: dist/*.zip
 
   freebsd:
-    name: freebsd x86_64
+    name: freebsd ${{ matrix.major }} x86_64
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # One package per major version: pkg only installs packages built for
+        # the running major (FreeBSD:14 / FreeBSD:15; GhostBSD follows 15).
+        include:
+          - { major: "14", release: "14.3" }
+          - { major: "15", release: "15.1" }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build in a FreeBSD VM
+      - name: Build the port in a FreeBSD VM
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
         with:
-          # Built on 14.x: the binary also runs on FreeBSD 15 and GhostBSD.
-          release: "14.3"
+          release: ${{ matrix.release }}
           usesh: true
-          envs: GITHUB_REF_NAME
-          prepare: pkg install -y rust libxkbcommon mesa-libs libX11 libXcursor libXrandr libXi
+          envs: GITHUB_REF_NAME GITHUB_SHA
+          prepare: pkg install -y git rust portlint libxkbcommon wayland libglvnd libX11 libXcursor libXrandr libXi
           run: |
             set -e
-            cargo build --release --locked
-            name="morgothstudio-${GITHUB_REF_NAME}-freebsd-x86_64"
+            case "$GITHUB_REF_NAME" in
+              v*) version="${GITHUB_REF_NAME#v}" ;;
+              # Manual run without a tag: package the checked-out tree.
+              *)  version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); export LOCAL_SOURCE="$PWD" ;;
+            esac
+            packaging/freebsd/build-port.sh "$version" dist
+            # Plain archive with the binary, for systems without pkg.
+            name="morgothstudio-${GITHUB_REF_NAME}-freebsd${{ matrix.major }}-x86_64"
             mkdir -p "dist/$name"
-            cp target/release/morgothstudio README.md assets/morgothstudio.desktop assets/morgothstudio-256.png "dist/$name/"
+            tar -xOf dist/*.pkg /usr/local/bin/morgothstudio > "dist/$name/morgothstudio"
+            chmod 755 "dist/$name/morgothstudio"
+            cp README.md LICENSE-MIT LICENSE-APACHE assets/morgothstudio.desktop assets/morgothstudio-256.png "dist/$name/"
             tar -C dist -czf "dist/$name.tar.gz" "$name"
+            rm -rf "dist/$name"
+            # The finished port is the same on both versions; publish it once.
+            [ "${{ matrix.major }}" = 15 ] || rm -f dist/morgothstudio-port-*.tar.gz
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: freebsd
-          path: dist/*.tar.gz
+          name: freebsd${{ matrix.major }}
+          path: |
+            dist/*.pkg
+            dist/*.tar.gz
 
   release:
     name: publish release

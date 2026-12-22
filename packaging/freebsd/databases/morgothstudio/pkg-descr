@@ -1,0 +1,8 @@
+MorgothStudio is a native, cross-platform graphical client for MongoDB,
+written in Rust. It offers a connection tree with databases, collections
+and indexes, a query editor with tree, table and JSON result views,
+document editing, aggregation pipelines and an embedded mongosh shell
+with autocompletion.
+
+Saved passwords are kept in the desktop keyring (Secret Service) or in
+an encrypted vault protected by a master password.
