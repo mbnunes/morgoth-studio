@@ -838,6 +838,20 @@ pub struct ShellTab {
 }
 
 impl ShellTab {
+    /// A shell whose editor starts with a query on `coll`.
+    pub fn for_collection(conn: ConnId, db: String, coll: &str) -> Self {
+        let target =
+            if !coll.is_empty() && coll.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !coll.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("db.{coll}")
+            } else {
+                format!("db.getCollection({})", serde_json::to_string(coll).unwrap_or_default())
+            };
+        Self {
+            script: format!("// Ctrl+Enter runs the script with mongosh, Ctrl+Space completes\n{target}.find({{}}).limit(20)"),
+            ..Self::new(conn, db)
+        }
+    }
+
     pub fn new(conn: ConnId, db: String) -> Self {
         let script = if db.is_empty() {
             "show dbs".to_string()

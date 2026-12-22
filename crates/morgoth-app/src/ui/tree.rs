@@ -421,7 +421,7 @@ fn coll_ui(ui: &mut Ui, conn: ConnId, db: &str, c: &CollNode, sel: &Selection, c
             *new_sel = Some(this_sel.clone());
         }
         if r.double_clicked() {
-            ctx.actions.push(AppAction::OpenCollection {
+            ctx.actions.push(AppAction::OpenDefault {
                 conn,
                 db: db.to_string(),
                 coll: name.clone(),

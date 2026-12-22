@@ -26,6 +26,15 @@ pub enum Theme {
     Light,
 }
 
+/// Tab opened by double-clicking a collection in the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DefaultTab {
+    #[default]
+    Collection,
+    Shell,
+    Aggregate,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -36,6 +45,7 @@ pub struct Settings {
     pub view_modes: HashMap<String, ViewMode>,
     /// Mode for collections that have none remembered yet: the last one picked.
     pub default_view_mode: ViewMode,
+    pub default_tab: DefaultTab,
 }
 
 impl Settings {
@@ -52,6 +62,7 @@ impl Default for Settings {
             font_scale: 1.0,
             view_modes: HashMap::new(),
             default_view_mode: ViewMode::Tree,
+            default_tab: DefaultTab::Collection,
         }
     }
 }
@@ -74,6 +85,7 @@ pub struct MorgothApp {
     confirm: Option<Confirm>,
     index_dialog: Option<IndexDialog>,
     show_about: bool,
+    show_prefs: bool,
     applied_theme: Option<(Theme, f32)>,
     secrets: Secrets,
     /// `save_password` of each profile as of the last save, to know which
@@ -155,6 +167,7 @@ impl MorgothApp {
             confirm: None,
             index_dialog: None,
             show_about: false,
+            show_prefs: false,
             applied_theme: None,
             secrets,
             saved_flags,
@@ -410,6 +423,17 @@ impl MorgothApp {
                     self.add_tab(TabKind::Aggregate(Box::new(AggregateTab::new(conn, db, coll, mode))));
                 }
                 AppAction::OpenShell { conn, db } => self.add_tab(TabKind::Shell(Box::new(ShellTab::new(conn, db)))),
+                AppAction::OpenDefault { conn, db, coll } => {
+                    let action = match self.settings.default_tab {
+                        DefaultTab::Collection => AppAction::OpenCollection { conn, db, coll },
+                        DefaultTab::Aggregate => AppAction::OpenAggregate { conn, db, coll },
+                        DefaultTab::Shell => {
+                            self.add_tab(TabKind::Shell(Box::new(ShellTab::for_collection(conn, db, &coll))));
+                            continue;
+                        }
+                    };
+                    self.handle_actions(vec![action]);
+                }
                 AppAction::RememberViewMode { key, mode } => {
                     self.settings.view_modes.insert(key, mode);
                     self.settings.default_view_mode = mode;
@@ -478,6 +502,11 @@ impl MorgothApp {
                             }
                         }
                     });
+                }
+                ui.separator();
+                if ui.button(format!("{} Preferences…", icon::GEAR)).clicked() {
+                    self.show_prefs = true;
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button(format!("{} Quit", icon::SIGN_OUT)).clicked() {
@@ -850,6 +879,32 @@ impl MorgothApp {
                 Some(false) => self.index_dialog = None,
                 None => {}
             }
+        }
+
+        if self.show_prefs {
+            let settings = &mut self.settings;
+            egui::Window::new(format!("{} Preferences", icon::GEAR))
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut self.show_prefs)
+                .show(ectx, |ui| {
+                    ui.strong("Opening a collection");
+                    ui.label(widgets::muted(ui, "Tab opened when you double-click a collection in the tree:"));
+                    ui.add_space(4.0);
+                    ui.radio_value(
+                        &mut settings.default_tab,
+                        DefaultTab::Collection,
+                        format!("{} Collection (documents)", icon::TABLE),
+                    );
+                    ui.radio_value(
+                        &mut settings.default_tab,
+                        DefaultTab::Shell,
+                        format!("{} Shell (mongosh)", icon::TERMINAL_WINDOW),
+                    );
+                    ui.radio_value(&mut settings.default_tab, DefaultTab::Aggregate, format!("{} Aggregate", icon::FUNNEL));
+                    ui.add_space(4.0);
+                    ui.label(widgets::muted(ui, "The toolbar and the right-click menu still open any of them."));
+                });
         }
 
         if self.show_about {

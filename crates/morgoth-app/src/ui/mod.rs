@@ -94,6 +94,12 @@ pub enum AppAction {
         conn: ConnId,
         db: String,
     },
+    /// Double-click on a collection: opens the tab chosen in Preferences.
+    OpenDefault {
+        conn: ConnId,
+        db: String,
+        coll: String,
+    },
     Prompt(Prompt),
     Confirm(Confirm),
     CreateIndex {
