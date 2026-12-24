@@ -2566,7 +2566,7 @@ dependencies = [
 
 [[package]]
 name = "morgoth-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bson",
@@ -2589,7 +2589,7 @@ dependencies = [
 
 [[package]]
 name = "morgoth-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "argon2",

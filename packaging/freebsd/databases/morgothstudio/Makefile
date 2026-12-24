@@ -1,6 +1,6 @@
 PORTNAME=	morgothstudio
 DISTVERSIONPREFIX=	v
-DISTVERSION=	0.1.3
+DISTVERSION=	0.1.4
 CATEGORIES=	databases
 
 MAINTAINER=	mutila@gmail.com
