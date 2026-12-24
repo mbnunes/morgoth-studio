@@ -3,6 +3,7 @@ pub mod conn_dialogs;
 pub mod doc_editor;
 pub mod results;
 pub mod tabs;
+pub mod tools;
 pub mod tree;
 pub mod widgets;
 
@@ -24,6 +25,13 @@ pub enum Route {
     Connect(ConnId),
     Disconnect,
     TestConnection,
+    /// Export / import: report in the status bar, maybe refresh the tree.
+    Background {
+        conn: ConnId,
+        refresh_db: Option<String>,
+    },
+    /// Commands sent by the Users window.
+    Users,
 }
 
 #[derive(Debug, Clone)]
@@ -114,6 +122,25 @@ pub enum AppAction {
     },
     Disconnect(ConnId),
     ShowConnectionManager,
+    /// Open the export dialog, prefilled with a query.
+    Export {
+        conn: ConnId,
+        db: String,
+        coll: String,
+        filter: String,
+        projection: String,
+        sort: String,
+    },
+    /// Open the import dialog for a database (and maybe a collection).
+    Import {
+        conn: ConnId,
+        db: String,
+        coll: Option<String>,
+    },
+    ShowUsers {
+        conn: ConnId,
+        db: String,
+    },
     /// Remember the result view mode picked for a collection.
     RememberViewMode {
         key: String,

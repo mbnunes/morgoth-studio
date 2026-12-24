@@ -16,6 +16,7 @@ use crate::secrets::{Cmd, Event, Secrets};
 use crate::ui::conn_dialogs::{ConnManager, ManagerAction};
 use crate::ui::results::ViewMode;
 use crate::ui::tabs::{AggregateTab, CollectionTab, ShellTab, Tab, TabKind};
+use crate::ui::tools::{self, ExportDialog, ImportDialog, Outcome, UsersWindow};
 use crate::ui::tree::{ConnNode, ConnState, Load, Tree};
 use crate::ui::{AppAction, Confirm, Ctx, IndexDialog, Prompt, PromptKind, Route, Status, view_mode_key, widgets};
 
@@ -94,6 +95,10 @@ pub struct MorgothApp {
     /// Passwords last sent to the secret store, to skip redundant writes.
     stored: HashMap<ConnId, Password>,
     vault_dialog: Option<VaultDialog>,
+    export_dialog: Option<ExportDialog>,
+    import_dialog: Option<ImportDialog>,
+    users: Option<UsersWindow>,
+    show_tasks: bool,
 }
 
 /// Master password prompt for the encrypted vault.
@@ -173,6 +178,10 @@ impl MorgothApp {
             saved_flags,
             stored,
             vault_dialog: None,
+            export_dialog: None,
+            import_dialog: None,
+            users: None,
+            show_tasks: false,
         }
     }
 
@@ -334,6 +343,15 @@ impl MorgothApp {
         for id in to_cancel {
             self.backend.cancel(id);
         }
+        if let Some(u) = self.users.take_if(|u| u.conn == conn) {
+            to_cancel_late(&self.backend, u.pending());
+        }
+        if self.export_dialog.as_ref().is_some_and(|d| d.conn == conn) {
+            self.export_dialog = None;
+        }
+        if self.import_dialog.as_ref().is_some_and(|d| d.conn == conn) {
+            self.import_dialog = None;
+        }
         self.tree.remove(conn);
         let id = self.backend.send(Request::Disconnect { conn });
         self.routes.insert(id, Route::Disconnect);
@@ -393,6 +411,25 @@ impl MorgothApp {
                             ctx.status.error(format!("Connection to {} failed: {e}", node.profile.name));
                             node.state = ConnState::Failed(e);
                         }
+                    }
+                }
+                Route::Background { conn, refresh_db } => match resp.result {
+                    Ok(Reply::Exported(n)) => ctx.status.info(format!("{n} document(s) exported")),
+                    Ok(Reply::Imported(n)) => {
+                        ctx.status.info(format!("{n} document(s) imported"));
+                        if let Some(db) = refresh_db
+                            && self.tree.find_mut(conn).is_some()
+                        {
+                            self.tree.refresh_collections(conn, &db, &mut ctx);
+                        }
+                    }
+                    Ok(Reply::Cancelled) => ctx.status.info("Task cancelled"),
+                    Ok(_) => {}
+                    Err(e) => ctx.status.error(e),
+                },
+                Route::Users => {
+                    if let Some(u) = &mut self.users {
+                        u.on_response(resp.id, resp.result, &mut ctx);
                     }
                 }
                 Route::Disconnect => {}
@@ -459,6 +496,21 @@ impl MorgothApp {
                 AppAction::RefreshCollections { conn, db } => self.with_ctx(|tree, ctx| tree.refresh_collections(conn, &db, ctx)),
                 AppAction::Disconnect(conn) => self.disconnect(conn),
                 AppAction::ShowConnectionManager => self.manager.open = true,
+                AppAction::Export {
+                    conn,
+                    db,
+                    coll,
+                    filter,
+                    projection,
+                    sort,
+                } => self.export_dialog = Some(ExportDialog::new(conn, db, coll, filter, projection, sort)),
+                AppAction::Import { conn, db, coll } => self.import_dialog = Some(ImportDialog::new(conn, db, coll)),
+                AppAction::ShowUsers { conn, db } => {
+                    if let Some(old) = self.users.take() {
+                        to_cancel_late(&self.backend, old.pending());
+                    }
+                    self.users = Some(UsersWindow::new(conn, db));
+                }
             }
         }
     }
@@ -544,59 +596,129 @@ impl MorgothApp {
         let connected = sel
             .conn
             .is_some_and(|c| self.tree.conns.iter().any(|n| n.profile.id == c && matches!(n.state, ConnState::Connected(_))));
+        let coll_sel = sel.coll.is_some() && connected;
+        let a = |ui: &Ui, d: (u8, u8, u8), l: (u8, u8, u8)| widgets::accent(ui, d, l);
+        let mut actions = Vec::new();
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            if widgets::tool_button(ui, icon::PLUGS_CONNECTED, "Connect", true)
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if widgets::tool_button(ui, icon::PLUGS_CONNECTED, "Connect", true, a(ui, (90, 170, 240), (30, 100, 190)))
                 .on_hover_text("Open the Connection Manager")
                 .clicked()
             {
                 self.manager.open = true;
             }
             ui.separator();
-            let coll_sel = sel.coll.is_some();
-            if widgets::tool_button(ui, icon::TABLE, "Collection", coll_sel && connected)
+            if widgets::tool_button(ui, icon::TABLE, "Collection", coll_sel, a(ui, (200, 200, 210), (80, 80, 95)))
                 .on_hover_text("Open the selected collection")
+                .on_disabled_hover_text("Select a collection in the tree")
                 .clicked()
             {
-                self.handle_actions(vec![AppAction::OpenCollection {
+                actions.push(AppAction::OpenCollection {
                     conn: sel.conn.unwrap(),
                     db: sel.db.clone().unwrap(),
                     coll: sel.coll.clone().unwrap(),
-                }]);
+                });
             }
-            if widgets::tool_button(ui, icon::TERMINAL_WINDOW, "Shell", connected)
-                .on_hover_text("Open a mongosh shell for the selection")
+            if widgets::tool_button(ui, icon::TERMINAL_WINDOW, "IntelliShell", connected, a(ui, (220, 220, 220), (60, 60, 60)))
+                .on_hover_text("Open a shell (mongosh with autocompletion) for the selection")
+                .on_disabled_hover_text("Select a connected server in the tree")
                 .clicked()
             {
-                self.handle_actions(vec![AppAction::OpenShell {
+                actions.push(AppAction::OpenShell {
                     conn: sel.conn.unwrap(),
                     db: sel.db.clone().unwrap_or_default(),
-                }]);
+                });
             }
-            if widgets::tool_button(ui, icon::FUNNEL, "Aggregate", coll_sel && connected)
+            if widgets::tool_button(ui, icon::FLOW_ARROW, "Aggregate", coll_sel, a(ui, (230, 120, 110), (190, 60, 50)))
                 .on_hover_text("Aggregation editor for the selected collection")
+                .on_disabled_hover_text("Select a collection in the tree")
                 .clicked()
             {
-                self.handle_actions(vec![AppAction::OpenAggregate {
+                actions.push(AppAction::OpenAggregate {
                     conn: sel.conn.unwrap(),
                     db: sel.db.clone().unwrap(),
                     coll: sel.coll.clone().unwrap(),
-                }]);
+                });
             }
             ui.separator();
-            if widgets::tool_button(ui, icon::ARROW_CLOCKWISE, "Refresh", connected)
+            if widgets::tool_button(ui, icon::LIST_CHECKS, &self.tasks_label(), true, a(ui, (120, 170, 230), (40, 90, 170)))
+                .on_hover_text("Show running and finished operations")
+                .clicked()
+            {
+                self.show_tasks = !self.show_tasks;
+            }
+            if widgets::tool_button(ui, icon::EXPORT, "Export", coll_sel, a(ui, (120, 200, 120), (30, 130, 50)))
+                .on_hover_text("Export the selected collection to JSON or CSV")
+                .on_disabled_hover_text("Select a collection in the tree")
+                .clicked()
+            {
+                actions.push(AppAction::Export {
+                    conn: sel.conn.unwrap(),
+                    db: sel.db.clone().unwrap(),
+                    coll: sel.coll.clone().unwrap(),
+                    filter: String::new(),
+                    projection: String::new(),
+                    sort: String::new(),
+                });
+            }
+            let db_sel = sel.db.is_some() && connected;
+            if widgets::tool_button(ui, icon::DOWNLOAD_SIMPLE, "Import", db_sel, a(ui, (110, 170, 240), (30, 90, 180)))
+                .on_hover_text("Import a JSON or CSV file into the selected database")
+                .on_disabled_hover_text("Select a database or collection in the tree")
+                .clicked()
+            {
+                actions.push(AppAction::Import {
+                    conn: sel.conn.unwrap(),
+                    db: sel.db.clone().unwrap(),
+                    coll: sel.coll.clone(),
+                });
+            }
+            ui.separator();
+            if widgets::tool_button(ui, icon::USERS, "Users", connected, a(ui, (110, 160, 230), (40, 90, 170)))
+                .on_hover_text("Manage the users of a database")
+                .on_disabled_hover_text("Select a connected server in the tree")
+                .clicked()
+            {
+                actions.push(AppAction::ShowUsers {
+                    conn: sel.conn.unwrap(),
+                    db: sel.db.clone().unwrap_or_default(),
+                });
+            }
+            ui.separator();
+            if widgets::tool_button(ui, icon::ARROW_CLOCKWISE, "Refresh", connected, a(ui, (200, 200, 210), (80, 80, 95)))
                 .on_hover_text("Refresh the selected tree node")
                 .clicked()
             {
                 let conn = sel.conn.unwrap();
                 match sel.db.clone() {
-                    Some(db) => self.handle_actions(vec![AppAction::RefreshCollections { conn, db }]),
-                    None => self.handle_actions(vec![AppAction::RefreshDatabases(conn)]),
+                    Some(db) => actions.push(AppAction::RefreshCollections { conn, db }),
+                    None => actions.push(AppAction::RefreshDatabases(conn)),
                 }
             }
-            if widgets::tool_button(ui, icon::PLUGS, "Disconnect", sel.conn.is_some()).clicked() {
-                self.disconnect(sel.conn.unwrap());
+            if widgets::tool_button(ui, icon::PLUGS, "Disconnect", sel.conn.is_some(), a(ui, (220, 140, 90), (180, 90, 30)))
+                .on_hover_text("Close the selected connection")
+                .clicked()
+            {
+                actions.push(AppAction::Disconnect(sel.conn.unwrap()));
             }
         });
+        self.handle_actions(actions);
+    }
+
+    fn tasks_label(&self) -> String {
+        match self.backend.running_tasks() {
+            0 => "Tasks".into(),
+            n => format!("Tasks ({n})"),
+        }
+    }
+
+    /// Names of the databases of a connection known to the tree.
+    fn db_names(&self, conn: ConnId) -> Vec<String> {
+        match self.tree.conns.iter().find(|c| c.profile.id == conn).map(|c| &c.dbs) {
+            Some(Load::Ready(dbs)) => dbs.iter().map(|d| d.info.name.clone()).collect(),
+            _ => Vec::new(),
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui) {
@@ -708,8 +830,61 @@ impl MorgothApp {
         }
     }
 
+    fn tool_dialogs(&mut self, ectx: &egui::Context) {
+        if let Some(d) = &mut self.export_dialog {
+            match d.show(ectx) {
+                Some(Outcome::Submit(req)) => {
+                    let conn = d.conn;
+                    self.export_dialog = None;
+                    let id = self.backend.send(*req);
+                    self.routes.insert(id, Route::Background { conn, refresh_db: None });
+                    self.status.info("Exporting…");
+                    self.show_tasks = true;
+                }
+                Some(Outcome::Cancel) => self.export_dialog = None,
+                None => {}
+            }
+        }
+        if let Some(d) = &mut self.import_dialog {
+            match d.show(ectx) {
+                Some(Outcome::Submit(req)) => {
+                    let refresh_db = match &*req {
+                        Request::Import { db, .. } => Some(db.clone()),
+                        _ => None,
+                    };
+                    let conn = d.conn;
+                    self.import_dialog = None;
+                    let id = self.backend.send(*req);
+                    self.routes.insert(id, Route::Background { conn, refresh_db });
+                    self.status.info("Importing…");
+                    self.show_tasks = true;
+                }
+                Some(Outcome::Cancel) => self.import_dialog = None,
+                None => {}
+            }
+        }
+        if self.users.is_some() {
+            let dbs = self.db_names(self.users.as_ref().unwrap().conn);
+            let names = self.conn_names();
+            let mut actions = Vec::new();
+            let mut ctx = Ctx {
+                backend: &self.backend,
+                routes: &mut self.routes,
+                actions: &mut actions,
+                status: &mut self.status,
+                conn_names: &names,
+            };
+            let open = self.users.as_mut().unwrap().show(ectx, &mut ctx, &dbs);
+            if !open && let Some(u) = self.users.take() {
+                to_cancel_late(&self.backend, u.pending());
+            }
+            self.handle_actions(actions);
+        }
+    }
+
     fn dialogs(&mut self, ectx: &egui::Context) {
         self.vault_dialog(ectx);
+        self.tool_dialogs(ectx);
         self.manager.secrets_label = self.secrets.label();
         // Connection manager / editor.
         let names = self.conn_names();
@@ -833,7 +1008,7 @@ impl MorgothApp {
                 ui.set_min_width(420.0);
                 ui.heading(format!("Add Index — {}.{}", d.db, d.coll));
                 ui.label("Keys");
-                widgets::code_editor(ui, Id::unique("index_keys"), &mut d.keys, "js", 3);
+                widgets::code_editor(ui, Id::unique("index_keys"), &mut d.keys, "json", 3);
                 ui.label(widgets::muted(
                     ui,
                     "e.g. { name: 1, age: -1 }, { location: \"2dsphere\" }, { \"$**\": \"text\" }",
@@ -1022,6 +1197,14 @@ impl eframe::App for MorgothApp {
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.show_tasks {
+            let names = self.conn_names();
+            egui::Panel::bottom("tasks").resizable(true).default_size(170.0).min_size(80.0).show(ui, |ui| {
+                if !tools::tasks_panel(ui, &self.backend, &names) {
+                    self.show_tasks = false;
+                }
+            });
+        }
 
         let names = self.conn_names();
         let mut actions = Vec::new();
@@ -1053,5 +1236,12 @@ impl eframe::App for MorgothApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+    }
+}
+
+/// Cancel requests whose owner went away (their responses are dropped).
+fn to_cancel_late(backend: &Backend, ids: Vec<ReqId>) {
+    for id in ids {
+        backend.cancel(id);
     }
 }

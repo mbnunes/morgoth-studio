@@ -7,6 +7,7 @@ pub mod password;
 pub mod secrets;
 pub mod shell;
 pub mod store;
+pub mod transfer;
 
 pub use bson;
 pub use mongodb;

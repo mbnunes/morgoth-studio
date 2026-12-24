@@ -330,6 +330,18 @@ impl CollectionTab {
                     self.mutate(ctx, tab_id, op);
                 }
             }
+            ResultAction::SetValue { doc, path, value } => {
+                if let Some(id) = self.results.docs.get(doc).and_then(|d| d.get("_id")) {
+                    let op = Mutation::SetField {
+                        db: self.db.clone(),
+                        coll: self.coll.clone(),
+                        id: id.clone(),
+                        path,
+                        value: Some(value),
+                    };
+                    self.mutate(ctx, tab_id, op);
+                }
+            }
             ResultAction::Delete(i) => self.confirm_delete = Some(i),
             ResultAction::Duplicate(i) => {
                 if let Some(d) = self.results.docs.get(i).cloned() {
@@ -485,7 +497,7 @@ impl CollectionTab {
             let first = self.page * self.page_size + if self.results.docs.is_empty() { 0 } else { 1 };
             let last = self.page * self.page_size + self.results.docs.len() as u64;
             let of = self.effective_total().map(|t| format!(" of {t}")).unwrap_or_default();
-            ui.label(format!("{first}–{last}{of}"));
+            ui.label(format!("Documents {first} to {last}{of}"));
             if ui
                 .add_enabled(!at_end, egui::Button::new(icon::CARET_RIGHT))
                 .on_hover_text("Next page")
@@ -523,11 +535,48 @@ impl CollectionTab {
                 if let Some(d) = self.elapsed {
                     ui.label(widgets::muted(ui, format!("{} {}", icon::TIMER, format_duration(d))));
                 }
-                if ui.button(format!("{} Insert", icon::PLUS)).on_hover_text("Insert document(s)").clicked() {
-                    self.handle_action(ResultAction::Insert, ctx, tab_id);
+                ui.separator();
+                let sel = self.results.selected.filter(|&i| i < self.results.docs.len());
+                let mut act = None;
+                let green = widgets::accent(ui, (120, 200, 120), (30, 130, 50));
+                let blue = widgets::accent(ui, (110, 170, 240), (30, 90, 180));
+                if widgets::icon_button(ui, icon::EXPORT, "Export the documents matching this query…", true, Some(blue)).clicked() {
+                    ctx.actions.push(AppAction::Export {
+                        conn: self.conn,
+                        db: self.db.clone(),
+                        coll: self.coll.clone(),
+                        filter: self.query.clone(),
+                        projection: self.projection.clone(),
+                        sort: self.sort.clone(),
+                    });
+                }
+                ui.separator();
+                let red = ui.visuals().error_fg_color;
+                if widgets::icon_button(ui, icon::TRASH, "Delete the selected document (Del)", sel.is_some(), Some(red)).clicked() {
+                    act = sel.map(ResultAction::Delete);
+                }
+                if widgets::icon_button(ui, icon::COPY_SIMPLE, "Duplicate the selected document", sel.is_some(), None).clicked() {
+                    act = sel.map(ResultAction::Duplicate);
+                }
+                if widgets::icon_button(ui, icon::COPY, "Copy the selected document", sel.is_some(), None).clicked()
+                    && let Some(d) = sel.and_then(|i| self.results.docs.get(i))
+                {
+                    ui.ctx().copy_text(ejson::format_document(d));
+                }
+                if widgets::icon_button(ui, icon::PENCIL_SIMPLE, "Edit the selected document as JSON (Enter)", sel.is_some(), None).clicked() {
+                    act = sel.map(ResultAction::EditDocument);
+                }
+                if widgets::icon_button(ui, icon::FILE_PLUS, "Insert document(s)", true, Some(green)).clicked() {
+                    act = Some(ResultAction::Insert);
+                }
+                if let Some(i) = sel {
+                    ui.label(widgets::muted(ui, format!("document {} selected", self.page * self.page_size + i as u64 + 1)));
                 }
                 if self.pending_mutation.is_some() {
                     ui.spinner();
+                }
+                if let Some(a) = act {
+                    self.handle_action(a, ctx, tab_id);
                 }
             });
         });
@@ -767,7 +816,7 @@ impl AggregateTab {
                 }
             });
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                widgets::code_editor(ui, editor_id, &mut self.pipeline, "js", 8);
+                widgets::code_editor(ui, editor_id, &mut self.pipeline, "json", 8);
             });
         });
         if run {

@@ -287,6 +287,9 @@ fn conn_ui(ui: &mut Ui, node: &ConnNode, sel: &Selection, filter: &str, ctx: &mu
             if ui.button(format!("{} Refresh", icon::ARROW_CLOCKWISE)).clicked() {
                 ctx.actions.push(AppAction::RefreshDatabases(conn));
             }
+            if ui.button(format!("{} Manage Users…", icon::USERS)).clicked() {
+                ctx.actions.push(AppAction::ShowUsers { conn, db: String::new() });
+            }
             ui.separator();
             if ui.button(format!("{} Disconnect", icon::PLUGS)).clicked() {
                 ctx.actions.push(AppAction::Disconnect(conn));
@@ -362,6 +365,16 @@ fn db_ui(ui: &mut Ui, conn: ConnId, d: &DbNode, sel: &Selection, filter: &str, c
             }
             if ui.button(format!("{} Refresh", icon::ARROW_CLOCKWISE)).clicked() {
                 ctx.actions.push(AppAction::RefreshCollections { conn, db: db.clone() });
+            }
+            if ui.button(format!("{} Import…", icon::DOWNLOAD_SIMPLE)).clicked() {
+                ctx.actions.push(AppAction::Import {
+                    conn,
+                    db: db.clone(),
+                    coll: None,
+                });
+            }
+            if ui.button(format!("{} Manage Users…", icon::USERS)).clicked() {
+                ctx.actions.push(AppAction::ShowUsers { conn, db: db.clone() });
             }
             if ui.button(format!("{} Copy Name", icon::COPY)).clicked() {
                 ui.ctx().copy_text(db.clone());
@@ -445,6 +458,24 @@ fn coll_ui(ui: &mut Ui, conn: ConnId, db: &str, c: &CollNode, sel: &Selection, c
             }
             if ui.button(format!("{} Open Shell", icon::TERMINAL_WINDOW)).clicked() {
                 ctx.actions.push(AppAction::OpenShell { conn, db: db.to_string() });
+            }
+            ui.separator();
+            if ui.button(format!("{} Export…", icon::EXPORT)).clicked() {
+                ctx.actions.push(AppAction::Export {
+                    conn,
+                    db: db.to_string(),
+                    coll: name.clone(),
+                    filter: String::new(),
+                    projection: String::new(),
+                    sort: String::new(),
+                });
+            }
+            if ui.button(format!("{} Import…", icon::DOWNLOAD_SIMPLE)).clicked() {
+                ctx.actions.push(AppAction::Import {
+                    conn,
+                    db: db.to_string(),
+                    coll: Some(name.clone()),
+                });
             }
             ui.separator();
             if ui.button(format!("{} Add Index…", icon::LIST_NUMBERS)).clicked() {

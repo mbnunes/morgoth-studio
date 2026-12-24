@@ -152,7 +152,7 @@ impl DocEditor {
                         let theme = egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
                         egui_extras::syntax_highlighting::code_view_ui(ui, &theme, &self.text, "js");
                     } else {
-                        widgets::code_editor(ui, self.id.with("text"), &mut self.text, "js", 20);
+                        widgets::code_editor(ui, self.id.with("text"), &mut self.text, "json", 20);
                     }
                 });
             });
@@ -210,7 +210,7 @@ impl ValueEditor {
                     ui.checkbox(&mut self.as_string, "Store as String")
                         .on_hover_text("Off: the text is parsed as a value (e.g. 42, true, ISODate(\"…\"), { a: 1 })");
                 });
-                widgets::code_editor(ui, self.id.with("text"), &mut self.text, "js", 6);
+                widgets::code_editor(ui, self.id.with("text"), &mut self.text, "json", 6);
                 if let Some(e) = &self.error {
                     widgets::error_label(ui, e);
                 }

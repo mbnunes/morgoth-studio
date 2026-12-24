@@ -124,3 +124,56 @@ async fn end_to_end() {
 
     client::drop_database(&c, &db).await.unwrap();
 }
+
+#[tokio::test]
+async fn export_import_round_trip() {
+    use morgoth_core::transfer::{self, ExportFormat, ExportSpec, ImportFormat};
+    let Some(p) = profile() else {
+        eprintln!("MORGOTH_TEST_URI not set; skipping");
+        return;
+    };
+    let (c, _) = client::connect(&p).await.unwrap();
+    let db = format!("morgoth_xfer_{}", std::process::id());
+    let docs: Vec<_> = (0..12)
+        .map(|i| doc! { "n": i, "name": format!("p{i}"), "addr": { "city": "X", "zip": "007" }, "tags": ["a"], "when": morgoth_core::bson::DateTime::from_millis(1_600_000_000_000 + i) })
+        .collect();
+    client::insert_documents(&c, &db, "src", docs).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("morgoth_xfer_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (fmt, ifmt) in [
+        (ExportFormat::JsonArray, ImportFormat::Json),
+        (ExportFormat::JsonLines, ImportFormat::Json),
+        (ExportFormat::Csv, ImportFormat::Csv),
+    ] {
+        let path = dir.join(format!("out.{}", fmt.extension())).display().to_string();
+        let spec = ExportSpec {
+            filter: doc! { "n": { "$gte": 2 } },
+            projection: None,
+            sort: Some(doc! { "n": 1 }),
+            format: fmt,
+            path: path.clone(),
+        };
+        assert_eq!(transfer::export_collection(&c, &db, "src", &spec).await.unwrap(), 10);
+        let dst = format!("dst_{}", fmt.extension());
+        assert_eq!(transfer::import_file(&c, &db, &dst, &path, ifmt).await.unwrap(), 10);
+        let r = client::find(
+            &c,
+            &db,
+            &dst,
+            &FindSpec {
+                filter: doc! { "n": 5 },
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let d = &r.docs[0];
+        assert_eq!(d.get_str("name").unwrap(), "p5", "{fmt:?}");
+        assert_eq!(d.get_document("addr").unwrap().get_str("zip").unwrap(), "007", "{fmt:?}");
+        assert!(d.get_datetime("when").is_ok(), "{fmt:?}: {d}");
+        assert!(matches!(d.get("_id"), Some(Bson::ObjectId(_))), "{fmt:?}");
+    }
+    client::drop_database(&c, &db).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

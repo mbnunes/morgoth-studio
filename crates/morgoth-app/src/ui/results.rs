@@ -22,11 +22,40 @@ pub enum ViewMode {
 #[derive(Debug, Clone)]
 pub enum ResultAction {
     EditDocument(usize),
-    EditValue { doc: usize, path: String },
-    RemoveField { doc: usize, path: String },
+    EditValue {
+        doc: usize,
+        path: String,
+    },
+    RemoveField {
+        doc: usize,
+        path: String,
+    },
+    /// Inline edit committed: set `path` of document `doc` to `value`.
+    SetValue {
+        doc: usize,
+        path: String,
+        value: Bson,
+    },
     Delete(usize),
     Duplicate(usize),
     Insert,
+}
+
+/// A cell being edited in place (Studio 3T style).
+struct InlineEdit {
+    doc: usize,
+    path: String,
+    text: String,
+    original: String,
+    /// Strings are edited raw (no quotes) and stay strings.
+    was_string: bool,
+    focused: bool,
+    error: Option<String>,
+}
+
+enum InlineOutcome {
+    Commit,
+    Cancel,
 }
 
 #[derive(Default)]
@@ -37,7 +66,11 @@ pub struct ResultView {
     pub first_number: u64,
     pub selected: Option<usize>,
     expanded: HashSet<(usize, String)>,
-    json_cache: Option<String>,
+    /// Pretty text of each document for the JSON view.
+    json_cache: Vec<String>,
+    /// Measured height of each document block in the JSON view.
+    json_heights: Vec<f32>,
+    inline: Option<InlineEdit>,
 }
 
 enum RowVal<'a> {
@@ -106,7 +139,9 @@ impl ResultView {
     pub fn set_docs(&mut self, docs: Vec<Document>, first_number: u64) {
         self.docs = docs;
         self.first_number = first_number;
-        self.json_cache = None;
+        self.json_cache.clear();
+        self.json_heights.clear();
+        self.inline = None;
         self.expanded.retain(|(i, _)| *i < self.docs.len());
         if self.selected.is_some_and(|s| s >= self.docs.len()) {
             self.selected = None;
@@ -217,10 +252,7 @@ impl ResultView {
         match self.mode {
             ViewMode::Tree => self.tree_ui(ui, id, editable),
             ViewMode::Table => self.table_ui(ui, id, editable),
-            ViewMode::Json => {
-                self.json_ui(ui, id);
-                None
-            }
+            ViewMode::Json => self.json_ui(ui, id, editable),
         }
     }
 
@@ -258,6 +290,11 @@ impl ResultView {
         if editable && ui.button(format!("{} Edit Value…", icon::PENCIL_SIMPLE_LINE)).clicked() {
             *action = Some(ResultAction::EditValue { doc, path: path.to_string() });
         }
+        if ui.button(format!("{} Copy Value as JSON", icon::BRACKETS_CURLY)).clicked()
+            && let Some(v) = get_path(&self.docs[doc], path)
+        {
+            ui.ctx().copy_text(ejson::format_pretty(v));
+        }
         if ui.button(format!("{} Copy Value", icon::COPY)).clicked()
             && let Some(v) = get_path(&self.docs[doc], path)
         {
@@ -278,12 +315,15 @@ impl ResultView {
     }
 
     fn tree_ui(&mut self, ui: &mut Ui, id: egui::Id, editable: bool) -> Option<ResultAction> {
+        let mut inline = self.inline.take();
         let rows = self.rows();
         let mut toggles: Vec<(usize, String)> = Vec::new();
         let mut select: Option<usize> = None;
         let mut action: Option<ResultAction> = None;
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         let selected = self.selected;
+        let mut outcome: Option<InlineOutcome> = None;
+        let mut start: Option<(usize, String)> = None;
 
         TableBuilder::new(ui)
             .id_salt(id.with("tree"))
@@ -330,12 +370,18 @@ impl ResultView {
                         ui.add(egui::Label::new(key).selectable(false).truncate());
                     });
                     row.col(|ui| {
-                        let color = widgets::type_color(ui, r.type_name());
-                        ui.add(
-                            egui::Label::new(RichText::new(r.value_text()).monospace().color(color))
-                                .selectable(false)
-                                .truncate(),
-                        );
+                        if let Some(ed) = inline.as_mut().filter(|e| e.doc == r.doc && e.path == r.path && r.depth > 0) {
+                            if let Some(o) = Self::inline_cell(ui, id, ed) {
+                                outcome = Some(o);
+                            }
+                        } else {
+                            let color = widgets::type_color(ui, r.type_name());
+                            ui.add(
+                                egui::Label::new(RichText::new(r.value_text()).monospace().color(color))
+                                    .selectable(false)
+                                    .truncate(),
+                            );
+                        }
                     });
                     row.col(|ui| {
                         ui.add(egui::Label::new(widgets::muted(ui, r.type_name())).selectable(false));
@@ -348,10 +394,7 @@ impl ResultView {
                         if container {
                             toggles.push((r.doc, r.path.clone()));
                         } else if editable {
-                            action = Some(ResultAction::EditValue {
-                                doc: r.doc,
-                                path: r.path.clone(),
-                            });
+                            start = Some((r.doc, r.path.clone()));
                         }
                     }
                     resp.context_menu(|ui| {
@@ -372,6 +415,31 @@ impl ResultView {
         }
         if select.is_some() {
             self.selected = select;
+        }
+        self.after_inline(inline, outcome, start, action)
+    }
+
+    /// Common end of the tree/table views: finish or restart inline editing.
+    fn after_inline(
+        &mut self,
+        inline: Option<InlineEdit>,
+        outcome: Option<InlineOutcome>,
+        start: Option<(usize, String)>,
+        mut action: Option<ResultAction>,
+    ) -> Option<ResultAction> {
+        match (inline, outcome) {
+            (Some(ed), Some(o)) => {
+                if let Some(a) = self.finish_inline(ed, o) {
+                    action = Some(a);
+                }
+            }
+            (ed, _) => self.inline = ed,
+        }
+        if let Some((doc, path)) = start {
+            self.selected = Some(doc);
+            if let Some(a) = self.start_inline(doc, &path) {
+                action = Some(a);
+            }
         }
         action
     }
@@ -394,10 +462,13 @@ impl ResultView {
                 }
             }
         }
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         let mut action = None;
         let mut select = None;
         let selected = self.selected;
+        let mut inline = self.inline.take();
+        let mut outcome: Option<InlineOutcome> = None;
+        let mut start: Option<(usize, String)> = None;
 
         egui::ScrollArea::horizontal()
             .id_salt(id.with("table_h"))
@@ -433,9 +504,14 @@ impl ResultView {
                         row.col(|ui| {
                             ui.label(widgets::muted(ui, (self.first_number + i as u64 + 1).to_string()));
                         });
-                        let mut clicked_col: Option<&String> = None;
                         for c in &cols {
+                            let editing = inline.as_mut().filter(|e| e.doc == i && e.path == *c);
                             let (_, resp) = row.col(|ui| match doc.get(c) {
+                                Some(_) if editing.is_some() => {
+                                    if let Some(o) = Self::inline_cell(ui, id, editing.unwrap()) {
+                                        outcome = Some(o);
+                                    }
+                                }
                                 Some(v) => {
                                     let tn = ejson::type_name(v);
                                     let text = single_line(&ejson::format_scalar(v));
@@ -450,8 +526,8 @@ impl ResultView {
                                     ui.label(widgets::muted(ui, "—"));
                                 }
                             });
-                            if resp.double_clicked() || resp.secondary_clicked() {
-                                clicked_col = Some(c);
+                            if resp.clicked() || resp.secondary_clicked() {
+                                select = Some(i);
                             }
                             resp.context_menu(|ui| {
                                 select = Some(i);
@@ -463,13 +539,12 @@ impl ResultView {
                             });
                             if resp.double_clicked() {
                                 if editable && doc.contains_key(c) {
-                                    action = Some(ResultAction::EditValue { doc: i, path: c.clone() });
+                                    start = Some((i, c.clone()));
                                 } else {
                                     action = Some(ResultAction::EditDocument(i));
                                 }
                             }
                         }
-                        let _ = clicked_col;
                         let resp = row.response();
                         if resp.clicked() {
                             select = Some(i);
@@ -480,21 +555,191 @@ impl ResultView {
         if select.is_some() {
             self.selected = select;
         }
+        self.after_inline(inline, outcome, start, action)
+    }
+
+    /// JSON view: one highlighted, selectable block per document, each with
+    /// its own header and actions, so documents can be edited one by one.
+    fn json_ui(&mut self, ui: &mut Ui, id: egui::Id, editable: bool) -> Option<ResultAction> {
+        if self.json_cache.len() != self.docs.len() {
+            self.json_cache = self.docs.iter().map(ejson::format_document).collect();
+            let line_h = ui.text_style_height(&egui::TextStyle::Monospace);
+            self.json_heights = self.json_cache.iter().map(|t| (t.lines().count() as f32) * line_h + 40.0).collect();
+        }
+        let mut heights = std::mem::take(&mut self.json_heights);
+        let mut action = None;
+        let mut select = None;
+        let selected = self.selected;
+        egui::ScrollArea::both().id_salt(id.with("json")).auto_shrink([false, false]).show(ui, |ui| {
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..self.docs.len() {
+                let width = ui.available_width().max(1.0);
+                let est = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, heights[i]));
+                if !ui.is_rect_visible(est) {
+                    ui.allocate_space(egui::vec2(width, heights[i]));
+                    continue;
+                }
+                let is_sel = selected == Some(i);
+                let frame = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(6, 4)).stroke(if is_sel {
+                    ui.visuals().selection.stroke
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke
+                });
+                let resp = frame
+                    .show(ui, |ui| {
+                        ui.set_min_width(width - 14.0);
+                        // Header: number, _id and per-document actions.
+                        let header = ui.horizontal(|ui| {
+                            let doc = &self.docs[i];
+                            ui.label(RichText::new(format!("({})", self.first_number + i as u64 + 1)).strong());
+                            if let Some(oid) = doc.get("_id") {
+                                ui.label(
+                                    RichText::new(ejson::format_inline(oid))
+                                        .monospace()
+                                        .color(widgets::type_color(ui, ejson::type_name(oid))),
+                                );
+                            }
+                            ui.label(widgets::muted(ui, format!("{} fields", doc.len())));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if editable {
+                                    if ui
+                                        .small_button(RichText::new(icon::TRASH).color(ui.visuals().error_fg_color))
+                                        .on_hover_text("Delete document")
+                                        .clicked()
+                                    {
+                                        action = Some(ResultAction::Delete(i));
+                                    }
+                                    if ui.small_button(icon::COPY_SIMPLE).on_hover_text("Duplicate document").clicked() {
+                                        action = Some(ResultAction::Duplicate(i));
+                                    }
+                                }
+                                if ui.small_button(icon::COPY).on_hover_text("Copy document").clicked() {
+                                    ui.ctx().copy_text(self.json_cache[i].clone());
+                                }
+                                let (ic, tip) = if editable {
+                                    (icon::PENCIL_SIMPLE, "Edit document (JSON)")
+                                } else {
+                                    (icon::EYE, "View document")
+                                };
+                                if ui.small_button(ic).on_hover_text(tip).clicked() {
+                                    action = Some(ResultAction::EditDocument(i));
+                                }
+                            });
+                        });
+                        let hr = header.response.interact(Sense::click());
+                        if hr.clicked() {
+                            select = Some(i);
+                        }
+                        if hr.double_clicked() {
+                            action = Some(ResultAction::EditDocument(i));
+                        }
+                        hr.context_menu(|ui| {
+                            select = Some(i);
+                            self.doc_menu(ui, i, editable, &mut action);
+                        });
+                        let r = widgets::bson_view(ui, id.with(("json_doc", i)), &self.json_cache[i], |ui| {
+                            select = Some(i);
+                            self.doc_menu(ui, i, editable, &mut action);
+                        });
+                        if r.clicked() || r.drag_started() || r.secondary_clicked() {
+                            select = Some(i);
+                        }
+                    })
+                    .response;
+                heights[i] = resp.rect.height();
+            }
+        });
+        self.json_heights = heights;
+        if select.is_some() {
+            self.selected = select;
+        }
         action
     }
 
-    fn json_ui(&mut self, ui: &mut Ui, id: egui::Id) {
-        let text = self.json_cache.get_or_insert_with(|| {
-            self.docs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| format!("/* {} */\n{}", self.first_number + i as u64 + 1, ejson::format_document(d)))
-                .collect::<Vec<_>>()
-                .join("\n\n")
+    /// Start editing a value in place; containers and multi-line strings fall
+    /// back to the value editor window, `_id` to the document editor.
+    fn start_inline(&mut self, doc: usize, path: &str) -> Option<ResultAction> {
+        let d = self.docs.get(doc)?;
+        if path == "_id" {
+            return Some(ResultAction::EditDocument(doc));
+        }
+        let v = get_path(d, path)?;
+        let (text, was_string) = match v {
+            Bson::Document(_) | Bson::Array(_) => {
+                return Some(ResultAction::EditValue { doc, path: path.to_string() });
+            }
+            Bson::String(s) if s.contains('\n') => {
+                return Some(ResultAction::EditValue { doc, path: path.to_string() });
+            }
+            Bson::String(s) => (s.clone(), true),
+            other => (ejson::format_inline(other), false),
+        };
+        self.inline = Some(InlineEdit {
+            doc,
+            path: path.to_string(),
+            original: text.clone(),
+            text,
+            was_string,
+            focused: false,
+            error: None,
         });
-        egui::ScrollArea::both().id_salt(id.with("json")).auto_shrink([false, false]).show(ui, |ui| {
-            let theme = egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
-            egui_extras::syntax_highlighting::code_view_ui(ui, &theme, text, "js");
-        });
+        None
+    }
+
+    /// Draw the in-place editor; returns what the user decided, if anything.
+    fn inline_cell(ui: &mut Ui, id: egui::Id, ed: &mut InlineEdit) -> Option<InlineOutcome> {
+        let eid = id.with(("inline", ed.doc, &ed.path));
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut ed.text)
+                .id(eid)
+                .font(egui::TextStyle::Monospace)
+                .margin(egui::vec2(2.0, 0.0))
+                .desired_width(f32::INFINITY),
+        );
+        if let Some(err) = &ed.error {
+            ui.painter()
+                .rect_stroke(resp.rect, 2.0, (1.5, ui.visuals().error_fg_color), egui::StrokeKind::Outside);
+            resp.clone().on_hover_text(err);
+        }
+        if !ed.focused {
+            ed.focused = true;
+            resp.request_focus();
+            let mut st = egui::text_edit::TextEditState::load(ui.ctx(), eid).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&ed.text)));
+            st.store(ui.ctx(), eid);
+            return None;
+        }
+        if resp.lost_focus() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                return Some(InlineOutcome::Cancel);
+            }
+            return Some(InlineOutcome::Commit);
+        }
+        None
+    }
+
+    /// Turn a finished inline edit into an action (or keep it open on error).
+    fn finish_inline(&mut self, mut ed: InlineEdit, outcome: InlineOutcome) -> Option<ResultAction> {
+        if matches!(outcome, InlineOutcome::Cancel) || ed.text == ed.original {
+            return None;
+        }
+        let value = if ed.was_string {
+            Ok(Bson::String(ed.text.clone()))
+        } else {
+            ejson::parse_value(&ed.text).map_err(|e| e.to_string())
+        };
+        match value {
+            Ok(value) => Some(ResultAction::SetValue {
+                doc: ed.doc,
+                path: ed.path,
+                value,
+            }),
+            Err(e) => {
+                ed.error = Some(format!("{e}  (Esc to cancel)"));
+                ed.focused = false;
+                self.inline = Some(ed);
+                None
+            }
+        }
     }
 }
