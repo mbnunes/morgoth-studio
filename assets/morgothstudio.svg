@@ -1,22 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- MorgothStudio icon: the Iron Crown with three Silmarils, shaped as a
-       database cylinder, before the three peaks of Thangorodrim. Original artwork. -->
+  <!-- MorgothStudio icon: the Iron Crown with three Silmarils as the top disk
+       of a stacked database. Original artwork. -->
   <defs>
     <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#060609"/>
       <stop offset="0.6" stop-color="#1c0a0b"/>
       <stop offset="1" stop-color="#4a1007"/>
     </linearGradient>
-    <radialGradient id="ember" cx="0.5" cy="0.42" r="0.45">
-      <stop offset="0" stop-color="#ff6a14" stop-opacity="0.75"/>
-      <stop offset="0.5" stop-color="#a3200a" stop-opacity="0.35"/>
+    <radialGradient id="ember" cx="0.5" cy="0.62" r="0.55">
+      <stop offset="0" stop-color="#ff6a14" stop-opacity="0.6"/>
+      <stop offset="0.5" stop-color="#a3200a" stop-opacity="0.3"/>
       <stop offset="1" stop-color="#000" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="rock" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#2a1210"/>
-      <stop offset="0.5" stop-color="#120707"/>
-      <stop offset="1" stop-color="#050404"/>
-    </linearGradient>
     <linearGradient id="iron" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0" stop-color="#16171a"/>
       <stop offset="0.32" stop-color="#555963"/>
@@ -44,33 +39,43 @@
       <stop offset="1" stop-color="#ffd36b" stop-opacity="0"/>
     </radialGradient>
     <filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="7"/></filter>
+    <filter id="glow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="2.2"/></filter>
     <clipPath id="round"><rect x="8" y="8" width="240" height="240" rx="52"/></clipPath>
   </defs>
 
   <g clip-path="url(#round)">
     <rect width="256" height="256" fill="url(#sky)"/>
     <rect width="256" height="256" fill="url(#ember)"/>
-    <!-- smoke / ash cloud -->
-    <g filter="url(#blur)" opacity="0.55">
-      <ellipse cx="128" cy="30" rx="70" ry="18" fill="#3b2422"/>
-      <ellipse cx="80" cy="50" rx="34" ry="12" fill="#2e1c1b"/>
-      <ellipse cx="178" cy="48" rx="34" ry="12" fill="#2e1c1b"/>
+    <g filter="url(#blur)" opacity="0.5">
+      <ellipse cx="128" cy="28" rx="70" ry="16" fill="#3b2422"/>
+      <ellipse cx="128" cy="236" rx="90" ry="16" fill="#ff5a14" opacity="0.5"/>
     </g>
-    <!-- Thangorodrim -->
-    <path d="M-10 256 L-10 190 L44 108 L58 124 L80 72 L100 118 L112 100 L128 34 L144 100 L156 118 L176 72 L198 124 L212 108 L266 190 L266 256 Z" fill="url(#rock)"/>
-    <!-- rim light on the ridges -->
-    <path d="M44 108 L58 124 L80 72 L100 118 L112 100 L128 34 L144 100 L156 118 L176 72 L198 124 L212 108" fill="none" stroke="#ff5a14" stroke-width="1.6" stroke-linejoin="round" opacity="0.55"/>
-    <!-- lava seams -->
-    <g stroke="#ff6a14" fill="none" stroke-linecap="round" opacity="0.85">
-      <path d="M128 34 L124 58 L130 78 L126 96" stroke-width="2.4"/>
-      <path d="M80 72 L84 90 L79 106" stroke-width="2"/>
-      <path d="M176 72 L172 90 L177 106" stroke-width="2"/>
-    </g>
-    <circle cx="128" cy="36" r="10" fill="#ff7a1a" opacity="0.5" filter="url(#blur)"/>
   </g>
 
-  <!-- The Iron Crown / database cylinder -->
-  <g transform="translate(128 0) scale(0.86) translate(-128 0) translate(0 52)">
+  <g transform="translate(128 0) scale(0.83) translate(-128 0) translate(0 -14)">
+    <!-- bottom disk -->
+    <path d="M50 232 L50 264 A78 20 0 0 0 206 264 L206 232 Z" fill="url(#iron)" stroke="#08080a" stroke-width="2.5"/>
+    <ellipse cx="128" cy="232" rx="78" ry="20" fill="url(#ironTop)" stroke="#08080a" stroke-width="2.5"/>
+    <!-- middle disk -->
+    <path d="M50 186 L50 218 A78 20 0 0 0 206 218 L206 186 Z" fill="url(#iron)" stroke="#08080a" stroke-width="2.5"/>
+    <ellipse cx="128" cy="186" rx="78" ry="20" fill="url(#ironTop)" stroke="#08080a" stroke-width="2.5"/>
+    <!-- molten seams between the disks -->
+    <g fill="none" stroke="#ff6a14" stroke-linecap="round">
+      <g filter="url(#glow)" stroke-width="5" opacity="0.8">
+        <path d="M52 222 A76 20 0 0 0 204 222"/>
+        <path d="M52 176 A76 20 0 0 0 204 176"/>
+      </g>
+      <g stroke-width="1.6">
+        <path d="M52 222 A76 20 0 0 0 204 222"/>
+        <path d="M52 176 A76 20 0 0 0 204 176"/>
+      </g>
+    </g>
+    <g fill="#80858f">
+      <circle cx="62" cy="206" r="2.3"/><circle cx="194" cy="206" r="2.3"/>
+      <circle cx="62" cy="252" r="2.3"/><circle cx="194" cy="252" r="2.3"/>
+    </g>
+
+    <!-- the Iron Crown (top disk) -->
     <g fill="url(#spike)" stroke="#08080a" stroke-width="2.2" stroke-linejoin="round">
       <path d="M56 134 L46 92 L76 126 Z"/>
       <path d="M78 128 L78 78 L98 122 Z"/>
@@ -80,26 +85,20 @@
       <path d="M158 122 L178 78 L178 128 Z"/>
       <path d="M180 126 L210 92 L200 134 Z"/>
     </g>
-    <path d="M50 132 L50 186 A78 20 0 0 0 206 186 L206 132 Z" fill="url(#iron)" stroke="#08080a" stroke-width="2.5"/>
-    <path d="M50 159 A78 20 0 0 0 206 159" fill="none" stroke="#08080a" stroke-width="3"/>
-    <path d="M50 162 A78 20 0 0 0 206 162" fill="none" stroke="#7a7f89" stroke-width="1.2" opacity="0.55"/>
+    <path d="M50 132 L50 172 A78 20 0 0 0 206 172 L206 132 Z" fill="url(#iron)" stroke="#08080a" stroke-width="2.5"/>
     <ellipse cx="128" cy="132" rx="78" ry="20" fill="url(#ironTop)" stroke="#08080a" stroke-width="2.5"/>
     <ellipse cx="128" cy="132" rx="64" ry="13" fill="#141518"/>
-    <g fill="#80858f">
-      <circle cx="62" cy="178" r="2.3"/><circle cx="194" cy="178" r="2.3"/>
-      <circle cx="62" cy="148" r="2.3"/><circle cx="194" cy="148" r="2.3"/>
-    </g>
     <!-- the three Silmarils -->
-    <circle cx="88" cy="164" r="24" fill="url(#halo)"/>
-    <circle cx="128" cy="170" r="30" fill="url(#halo)"/>
-    <circle cx="168" cy="164" r="24" fill="url(#halo)"/>
+    <circle cx="88" cy="157" r="22" fill="url(#halo)"/>
+    <circle cx="128" cy="162" r="27" fill="url(#halo)"/>
+    <circle cx="168" cy="157" r="22" fill="url(#halo)"/>
     <g stroke="#08080a" stroke-width="2">
-      <path d="M88 151 L98 164 L88 177 L78 164 Z" fill="url(#jewel)"/>
-      <path d="M128 153 L140 170 L128 187 L116 170 Z" fill="url(#jewel)"/>
-      <path d="M168 151 L178 164 L168 177 L158 164 Z" fill="url(#jewel)"/>
+      <path d="M88 145 L97 157 L88 169 L79 157 Z" fill="url(#jewel)"/>
+      <path d="M128 147 L139 162 L128 177 L117 162 Z" fill="url(#jewel)"/>
+      <path d="M168 145 L177 157 L168 169 L159 157 Z" fill="url(#jewel)"/>
     </g>
     <g fill="#fff" opacity="0.9">
-      <path d="M86 158 L88 153 L90 158 Z"/><path d="M126 161 L128 156 L130 161 Z"/><path d="M166 158 L168 153 L170 158 Z"/>
+      <path d="M86 151 L88 146 L90 151 Z"/><path d="M126 154 L128 149 L130 154 Z"/><path d="M166 151 L168 146 L170 151 Z"/>
     </g>
   </g>
 

@@ -25,7 +25,13 @@ recommends = "mongodb-mongosh"
 assets = [
     ["target/release/morgothstudio", "usr/bin/", "755"],
     ["../../assets/morgothstudio.desktop", "usr/share/applications/", "644"],
+    ["../../assets/morgothstudio-16.png", "usr/share/icons/hicolor/16x16/apps/morgothstudio.png", "644"],
+    ["../../assets/morgothstudio-32.png", "usr/share/icons/hicolor/32x32/apps/morgothstudio.png", "644"],
+    ["../../assets/morgothstudio-48.png", "usr/share/icons/hicolor/48x48/apps/morgothstudio.png", "644"],
+    ["../../assets/morgothstudio-64.png", "usr/share/icons/hicolor/64x64/apps/morgothstudio.png", "644"],
+    ["../../assets/morgothstudio-128.png", "usr/share/icons/hicolor/128x128/apps/morgothstudio.png", "644"],
     ["../../assets/morgothstudio-256.png", "usr/share/icons/hicolor/256x256/apps/morgothstudio.png", "644"],
+    ["../../assets/morgothstudio-512.png", "usr/share/icons/hicolor/512x512/apps/morgothstudio.png", "644"],
     ["../../assets/morgothstudio.svg", "usr/share/icons/hicolor/scalable/apps/morgothstudio.svg", "644"],
 ]
 

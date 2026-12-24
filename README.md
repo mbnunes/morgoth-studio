@@ -97,8 +97,8 @@ crates/morgoth-app    the egui application (binary: morgothstudio)
 
 ## Icon
 
-`assets/morgothstudio.svg` is the original artwork: the Iron Crown with three Silmarils, shaped as
-a database cylinder, before the three peaks of Thangorodrim. The other files in `assets/` are
+`assets/morgothstudio.svg` is the original artwork: the Iron Crown with three Silmarils as the top
+disk of a stacked database, joined by molten seams. The other files in `assets/` are
 generated from it:
 
 - PNGs at 16–1024 px;

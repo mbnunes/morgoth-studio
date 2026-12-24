@@ -26,21 +26,29 @@ USE_XORG=	x11 xcursor xi xrandr
 
 CARGO_INSTALL_PATH=	crates/morgoth-app
 
+# Fixed-size PNGs as well as the SVG: menus (MATE, Xfce, ...) look up 16-48 px
+# icons, and some do not fall back to the scalable directory.
+ICON_SIZES=	16 32 48 64 128 256 512
+
 PLIST_FILES=	bin/morgothstudio \
 		share/applications/morgothstudio.desktop \
-		share/icons/hicolor/256x256/apps/morgothstudio.png \
 		share/icons/hicolor/scalable/apps/morgothstudio.svg
+.for s in ${ICON_SIZES}
+PLIST_FILES+=	share/icons/hicolor/${s}x${s}/apps/morgothstudio.png
+.endfor
 
 post-install:
 	${STRIP_CMD} ${STAGEDIR}${PREFIX}/bin/morgothstudio
 	@${MKDIR} ${STAGEDIR}${DESKTOPDIR} \
-		${STAGEDIR}${PREFIX}/share/icons/hicolor/256x256/apps \
 		${STAGEDIR}${PREFIX}/share/icons/hicolor/scalable/apps
 	${INSTALL_DATA} ${WRKSRC}/assets/morgothstudio.desktop \
 		${STAGEDIR}${DESKTOPDIR}
-	${INSTALL_DATA} ${WRKSRC}/assets/morgothstudio-256.png \
-		${STAGEDIR}${PREFIX}/share/icons/hicolor/256x256/apps/morgothstudio.png
 	${INSTALL_DATA} ${WRKSRC}/assets/morgothstudio.svg \
 		${STAGEDIR}${PREFIX}/share/icons/hicolor/scalable/apps/morgothstudio.svg
+.for s in ${ICON_SIZES}
+	@${MKDIR} ${STAGEDIR}${PREFIX}/share/icons/hicolor/${s}x${s}/apps
+	${INSTALL_DATA} ${WRKSRC}/assets/morgothstudio-${s}.png \
+		${STAGEDIR}${PREFIX}/share/icons/hicolor/${s}x${s}/apps/morgothstudio.png
+.endfor
 
 .include <bsd.port.mk>
